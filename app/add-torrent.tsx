@@ -25,7 +25,7 @@ import { SelectionCard } from '../components/add/SelectionCard';
 import { DebridChoice, type DebridStatus } from '../components/add/DebridChoice';
 import { Card } from '../components/settings/SettingsParts';
 import { PrioritySheet } from '../components/detail/PrioritySheet';
-import { admissionFree, admit, pendingNeedOf, pendingOnDrive, type AdmissionOutcome } from '../utils/admission';
+import { admissionSpace, admit, cardOwedOf, pendingNeedOf, pendingOnDrive, tooBigForCard, type AdmissionOutcome } from '../utils/admission';
 import { useFreeSpace, useSpaceRecheck } from '../utils/useDownloadAdmission';
 import { fitsWithoutFile, roomBytes, untickBiggestUntilFits } from '../utils/addSpace';
 import { takePrefetchedMetadata } from '../components/search/metadataCache';
@@ -935,10 +935,12 @@ export default function AddTorrentScreen() {
   ) : null;
 
   // Writes land in the free-space path; in staging mode the SAF target must fit it too. Less the storage reserve.
-  const freeBytes = freeSpace ? admissionFree(freeSpace) : null;
+  // Staged to an SD card, the card is judged on its own: what is still to be copied there (cardOwedOf).
   const pending = pendingOnDrive(freeSpace?.path, telemetry.torrents, downloads, freeSpace);
-  const pendingNeed = pendingNeedOf(pending.torrents, pending.downloads);
-  const stagingFactor = freeSpace?.mode === 'staging' ? 2 : 1;
+  const space = freeSpace ? admissionSpace(freeSpace, pendingNeedOf(pending.torrents, pending.downloads), cardOwedOf(freeSpace, telemetry.torrents, downloads)) : null;
+  const freeBytes = space?.freeBytes ?? null;
+  const pendingNeed = space?.pendingNeed ?? 0;
+  const stagingFactor = space?.stagingFactor ?? 1;
   const admission: AdmissionOutcome | null =
     // A TorBox file list without sizes has nothing to measure against free space.
     meta && freeBytes !== null && selectedBytes > 0 && !(debridOn && !sizesKnown)
@@ -949,7 +951,10 @@ export default function AddTorrentScreen() {
           selectionBytes: selectedBytes,
         })
       : null;
-  const doesntFit = admission?.result === 'DoesntFit';
+  // A FAT32 card can never hold a file over 4 GB: a selection with one is refused here, not after 4 GB were written.
+  const largestSelected = meta ? meta.files.reduce((m, f) => (selected.has(f.index) && f.length > m ? f.length : m), 0) : 0;
+  const cardTooBig = !(debridOn && !sizesKnown) && tooBigForCard(freeSpace, largestSelected);
+  const doesntFit = admission?.result === 'DoesntFit' || cardTooBig;
   useSpaceRecheck((phase === 'preview' || phase === 'adding') && doesntFit, recheckSpace);
 
   // ---------- Preview ----------
@@ -978,6 +983,7 @@ export default function AddTorrentScreen() {
           selectedBytes={selectedBytes}
           totalBytes={meta.totalBytes}
           admission={admission}
+          tooBigForCard={cardTooBig}
           pendingNeed={pendingNeed}
           stagingFactor={stagingFactor}
           free={freeSpace}

@@ -472,15 +472,40 @@ object SafStorageManager {
             it.uri == treeUri && it.isReadPermission && it.isWritePermission
         }
 
-    /** `primary:Movies/X` becomes `/storage/emulated/0/Movies/X`. Other volumes map to `/storage/<id>/...`. */
+    /** The system's own storage provider, whose tree ids are `<volume>:<path>`. */
+    private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
+    /**
+     * True when [treeUri] is a folder on a removable card: the system storage provider on a volume other than the
+     * phone's own (`primary`, `home`). A Downloads-provider tree (`raw:` or `msd:` ids) or a cloud folder never is.
+     */
+    fun isCardTree(treeUri: Uri): Boolean = try {
+        val docId = DocumentsContract.getTreeDocumentId(treeUri)
+        val volume = docId.substringBefore(':', "")
+        treeUri.authority == EXTERNAL_STORAGE_AUTHORITY && volume.isNotEmpty() && volume != "primary" && volume != "home"
+    } catch (_: Exception) {
+        false
+    }
+
+    /**
+     * `primary:Movies/X` becomes `/storage/emulated/0/Movies/X`. Other volumes map to `/storage/<id>/...`. Only for the
+     * system storage provider: another provider's ids (the Downloads provider's `raw:`, `msd:`) are not volumes, so
+     * they have no path here.
+     */
     fun treeToPosixPath(treeUri: Uri): String? {
+        if (treeUri.authority != EXTERNAL_STORAGE_AUTHORITY) return null
         return try {
             val docId = DocumentsContract.getTreeDocumentId(treeUri)
             val idx = docId.indexOf(':')
             if (idx < 0) return null
             val volume = docId.substring(0, idx)
             val rel = docId.substring(idx + 1)
-            val root = if (volume == "primary") "/storage/emulated/0" else "/storage/$volume"
+            // `home` is the provider's Documents root on the phone's own storage.
+            val root = when (volume) {
+                "primary" -> "/storage/emulated/0"
+                "home" -> "/storage/emulated/0/Documents"
+                else -> "/storage/$volume"
+            }
             if (rel.isEmpty()) root else "$root/$rel"
         } catch (_: Exception) {
             null
@@ -742,8 +767,20 @@ object SafStorageManager {
             } ?: return "Couldn't write $label in your folder."
             if (doc.length() != source.length()) "Copy of $label didn't finish. Maglev will try again." else null
         } catch (e: Exception) {
-            e.message ?: "Copy failed for $label"
+            // A card that can't hold the file (FAT32's 4 GB) or is full says so in plain words, not "EFBIG (File too large)".
+            SafCopyTemp.driveFailure(e.message, errnoOf(e)) ?: e.message ?: "Copy failed for $label"
         }
+    }
+
+    /** The errno of the first `ErrnoException` in [e]'s causes, or null. */
+    private fun errnoOf(e: Throwable): Int? {
+        var t: Throwable? = e
+        var depth = 0
+        while (t != null && depth++ < 8) {
+            if (t is android.system.ErrnoException) return t.errno
+            t = t.cause
+        }
+        return null
     }
 
     /** The old direct write: create [name] and fill it. Used when the provider can't rename. Deletes only what it made. */

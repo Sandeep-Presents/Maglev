@@ -36,7 +36,7 @@ export interface AdmissionInput {
   freeBytes: number;
   /** What unfinished torrents and link downloads still have to write (`pendingNeedOf`). */
   pendingNeed: number;
-  /** 2 when the folder is SAF-staged, else 1. */
+  /** `stagingFactorOf`: 2 when a staged file and its copy sit on one drive, else 1. */
   stagingFactor: number;
   /** Bytes of the selection being added. */
   selectionBytes: number;
@@ -65,6 +65,11 @@ export interface PendingTorrent {
   downloadedBytes: number;
   /** The folder it writes to. */
   outputFolder?: string;
+  /** Staged and finished, its copy into the chosen folder not landed yet, or failed (`cardOwedOf`). */
+  copyPending?: boolean;
+  copyFailed?: boolean;
+  /** `too_big`: a copy the chosen folder's card can never hold, so it is not tried again and owes that drive nothing. */
+  copyFailedReason?: string | null;
 }
 
 /** A link download (or saved stream) as pending need sees it. `DownloadSnapshot` fits. */
@@ -80,6 +85,11 @@ export interface PendingDownload {
   error?: { code: string; httpStatus?: number | null } | null;
   /** The folder it writes to. */
   folder?: string;
+  /** Staged and finished, its copy into the chosen folder not landed yet, or failed (`cardOwedOf`). */
+  copyPending?: boolean;
+  copyFailed?: boolean;
+  /** `too_big`: a copy the chosen folder's card can never hold, so it is not tried again and owes that drive nothing. */
+  copyFailedReason?: string | null;
 }
 
 /** The drive a path is on: `internal`, an SD card's or USB drive's name, or null when the path doesn't say. */
@@ -87,6 +97,24 @@ function driveOf(path: string | null | undefined): string | null {
   if (!path) return null;
   if (/^\/(data|sdcard|storage\/(emulated|self))(\/|$)/.test(path)) return 'internal';
   return /^\/(?:storage|mnt\/media_rw)\/([^/]+)/.exec(path)?.[1].toLowerCase() ?? null;
+}
+
+/**
+ * How many times a new download's size has to fit in the free space `admissionFree` gives. A staged download is
+ * written in the staging folder on the phone and copied to the chosen folder when it finishes. When that folder is on
+ * another drive (an SD card), each drive needs the file once, and `admissionFree` already takes the smaller of the two
+ * free spaces, so the size is checked against each drive on its own: 1. When both are on one drive, the file and its
+ * copy sit there together: 2. A chosen folder whose drive or free space can't be told also counts 2, so a doubt never
+ * lets too much in. Not staged: 1. Kotlin `Admission.stagingFactorOf` matches (`admission-vectors.json`).
+ */
+export function stagingFactorOf(
+  fs: { mode?: string; path?: string | null; stagingRoot?: string | null; targetPath?: string | null; targetFreeBytes?: number | null } | null | undefined,
+): 1 | 2 {
+  if (fs?.mode !== 'staging') return 1;
+  if (typeof fs.targetFreeBytes !== 'number') return 2;
+  const own = driveOf(fs.stagingRoot ?? fs.path);
+  const target = driveOf(fs.targetPath);
+  return own && target && own !== target ? 1 : 2;
 }
 
 /**
@@ -110,6 +138,76 @@ export function pendingOnDrive<T extends PendingTorrent, D extends PendingDownlo
     !!root && !!folder && (folder === root || folder.startsWith(`${root}/`)) && (driveOf(staging?.targetPath) ?? drive) === drive;
   const here = (folder: string | undefined) => (driveOf(folder) ?? drive) === drive || copiedHere(folder);
   return { torrents: torrents.filter((t) => here(t.outputFolder)), downloads: downloads.filter((d) => here(d.folder)) };
+}
+
+/**
+ * What the chosen folder's drive still has to take when staged downloads are copied to another drive (an SD card).
+ * A staged item lands there whole when it is copied, however much is left to download, so each one not copied yet owes
+ * its full size: one that will still write (the same rows as `pendingNeedOf`), and a finished one whose copy is still
+ * to come or failed, except a copy that drive can never hold (`too_big`, not tried again). Work written straight to
+ * that drive owes what it still has to write. 0 when the chosen folder's drive can't be told. Kotlin
+ * `Admission.cardOwedFromList` matches (`admission-vectors.json`).
+ */
+export function cardOwedOf(
+  fs: { stagingRoot?: string | null; targetPath?: string | null } | null | undefined,
+  torrents: readonly PendingTorrent[],
+  downloads: readonly PendingDownload[],
+): number {
+  const root = fs?.stagingRoot?.replace(/\/+$/, '');
+  const target = driveOf(fs?.targetPath);
+  if (!root || !target) return 0;
+  const staged = (folder: string | undefined) => !!folder && (folder === root || folder.startsWith(`${root}/`));
+  const copyOwed = (r: { copyPending?: boolean; copyFailed?: boolean; copyFailedReason?: string | null }) =>
+    (!!r.copyPending || !!r.copyFailed) && r.copyFailedReason !== 'too_big';
+  let owed = 0;
+  for (const t of torrents) {
+    if (staged(t.outputFolder)) {
+      const comes = t.finished ? copyOwed(t) : t.pausedBy !== 'user';
+      if (comes) owed += Math.max(0, t.includedBytes ?? 0);
+    } else if (driveOf(t.outputFolder) === target) owed += torrentNeedOf(t);
+  }
+  for (const d of downloads) {
+    if (staged(d.folder)) {
+      const comes = d.state === 'finished' ? copyOwed(d) : downloadStillWrites(d);
+      if (comes && d.size && d.size > 0) owed += d.size;
+    } else if (driveOf(d.folder) === target) owed += downloadNeedOf(d);
+  }
+  return owed;
+}
+
+/**
+ * The free space, pending need and staging factor to hand to `admit`. Staged to another drive (`stagingFactorOf` 1),
+ * the phone and the card are judged apart: the phone against what is still to download (`pendingNeed`), the card
+ * against what is still to be copied there (`cardOwed`), and the one with less room left decides. Otherwise the
+ * smaller free space (`admissionFree`) with `pendingNeed`. Kotlin `Admission.spaceFor` matches.
+ */
+export function admissionSpace(
+  fs: { mode?: string; path?: string | null; freeBytes: number; totalBytes?: number; targetFreeBytes?: number | null; stagingRoot?: string | null; targetPath?: string | null },
+  pendingNeed: number,
+  cardOwed: number,
+): { freeBytes: number; pendingNeed: number; stagingFactor: 1 | 2; onCard: boolean } {
+  const stagingFactor = stagingFactorOf(fs);
+  if (stagingFactor === 2 || fs.mode !== 'staging' || typeof fs.targetFreeBytes !== 'number') {
+    return { freeBytes: admissionFree(fs), pendingNeed, stagingFactor, onCard: false };
+  }
+  const extra = Math.max(0, guardReserveOf(fs) - ADMISSION_RESERVE_BYTES);
+  const phone = Math.max(0, fs.freeBytes - extra);
+  const card = Math.max(0, fs.targetFreeBytes - extra);
+  return card - cardOwed < phone - pendingNeed
+    ? { freeBytes: card, pendingNeed: cardOwed, stagingFactor: 1, onCard: true }
+    : { freeBytes: phone, pendingNeed, stagingFactor: 1, onCard: false };
+}
+
+/** The biggest file FAT32 can hold: 4 GiB less one byte. */
+export const FAT32_MAX_FILE = 4294967295;
+
+/**
+ * True when the selection holds a file a FAT32 SD card can never hold (over 4 GiB less one byte) and the files end up on
+ * one (`getFreeSpace`'s `fatCard`: the chosen folder when staged). Refused before it starts, not after 4 GB were
+ * written or copied. `largestFileBytes` is the biggest selected file. Kotlin `Admission.tooBigForCard` matches.
+ */
+export function tooBigForCard(fs: { fatCard?: boolean } | null | undefined, largestFileBytes: number | null | undefined): boolean {
+  return fs?.fatCard === true && typeof largestFileBytes === 'number' && largestFileBytes > FAT32_MAX_FILE;
 }
 
 /** Same set as Kotlin `AutoRetry.RETRY_STATUSES`: an error worth another try. */
@@ -164,7 +262,7 @@ export function downloadNeedOf(d: PendingDownload): number {
  * A torrent or link download the user paused counts as 0 (see `torrentNeedOf`, `downloadStillWrites`).
  * Streams count with their estimated size, and an unknown size counts as 0.
  * Both lists are required: leaving the downloads out lets two big links be admitted against the same free space.
- * No staging factor here, for either kind: only the new selection is doubled.
+ * No staging factor here, for either kind: only the new selection can be doubled (`stagingFactorOf`).
  */
 export function pendingNeedOf(torrents: readonly PendingTorrent[], downloads: readonly PendingDownload[]): number {
   let need = 0;

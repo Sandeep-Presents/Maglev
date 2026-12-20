@@ -17,10 +17,22 @@ function check(name, cond, extra) {
 }
 
 async function main() {
-  const { admit, pendingNeedOf } = await import('../utils/admission.ts');
+  const { admit, pendingNeedOf, stagingFactorOf, cardOwedOf, admissionSpace, tooBigForCard, FAT32_MAX_FILE } = await import('../utils/admission.ts');
   const vectors = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'admission-vectors.json'), 'utf8'));
   check('at least 10 vectors', vectors.length >= 10, String(vectors.length));
   for (const v of vectors) {
+    // A staged-to-a-card vector: the free-space answer and the rows; the phone and the card are judged apart.
+    if (v.drives) {
+      const downloads = v.downloads.map((d) => ({ ...d, error: d.errorCode ? { code: d.errorCode, httpStatus: d.httpStatus } : null }));
+      const pendingNeed = pendingNeedOf(v.torrents, downloads);
+      const owed = cardOwedOf(v.drives, v.torrents, downloads);
+      check(`${v.name}: pendingNeed is ${v.expectPendingNeed}`, pendingNeed === v.expectPendingNeed, String(pendingNeed));
+      check(`${v.name}: the card is owed ${v.expectCardOwed}`, owed === v.expectCardOwed, String(owed));
+      const sp = admissionSpace(v.drives, pendingNeed, owed);
+      const out = admit({ freeBytes: sp.freeBytes, pendingNeed: sp.pendingNeed, stagingFactor: sp.stagingFactor, selectionBytes: v.selectionBytes });
+      check(`${v.name} -> ${v.expect}`, out.result === v.expect, `got ${out.result}, need ${out.need}, budget ${out.budget}`);
+      continue;
+    }
     // A vector gives either a ready pendingNeed or the torrents and link downloads it is computed from.
     let pendingNeed = v.pendingNeed;
     if (pendingNeed === undefined) {
@@ -35,10 +47,16 @@ async function main() {
       pendingNeed = pendingNeedOf(v.torrents, downloads);
       check(`${v.name}: pendingNeed is ${v.expectPendingNeed}`, pendingNeed === v.expectPendingNeed, String(pendingNeed));
     }
+    // A vector gives either a ready stagingFactor or the free-space answer it is computed from.
+    let stagingFactor = v.stagingFactor;
+    if (stagingFactor === undefined) {
+      stagingFactor = stagingFactorOf(v.space);
+      check(`${v.name}: stagingFactor is ${v.expectStagingFactor}`, stagingFactor === v.expectStagingFactor, String(stagingFactor));
+    }
     const out = admit({
       freeBytes: v.freeBytes,
       pendingNeed,
-      stagingFactor: v.stagingFactor,
+      stagingFactor,
       selectionBytes: v.selectionBytes,
     });
     check(`${v.name} -> ${v.expect}`, out.result === v.expect, `got ${out.result}, need ${out.need}, budget ${out.budget}`);
@@ -82,10 +100,23 @@ async function main() {
   check('admissionFree uses the smaller of folder and SAF target', admissionFree({ freeBytes: 5 * GiB, targetFreeBytes: 2 * GiB, totalBytes: 16 * GiB }) === 2 * GiB - 300 * MB);
   for (const f of ['app/add-torrent.tsx', 'utils/useDownloadAdmission.ts', 'utils/assistant/toolRunner.ts']) {
     const src = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
-    check(`${f}: admission gets admissionFree, not the raw free space`, /admissionFree\(/.test(src) && !/admit\(\{\s*freeBytes: Math\.min\(/.test(src) && (!f.includes('toolRunner') || /admit\(\{ freeBytes: s\.usableBytes/.test(src)));
+    check(`${f}: admission gets admissionFree, not the raw free space`, /admission(Free|Space)\(/.test(src) && !/admit\(\{\s*freeBytes: Math\.min\(/.test(src) && (!f.includes('toolRunner') || /admit\(\{ freeBytes: s\.usableBytes/.test(src)));
   }
   const feed = fs.readFileSync(path.join(__dirname, '..', 'modules/maglev-engine/android/src/main/java/com/maglev/engine/EngineHost.kt'), 'utf8');
-  check('feed admission takes off the storage reserve too', /StorageGuard\.shareCardFree\(free, /.test(feed));
+  check('feed admission takes off the storage reserve too', /StorageGuard\.shareCardFree\(Json\.long\(space\["freeBytes"\]\), total\)/.test(feed) && /StorageGuard\.shareCardFree\(it, total\)/.test(feed));
+  // A staged file on the phone and its copy on an SD card each need the size once, not twice on the smaller drive
+  // (a 50 GB file with 60 GB on the phone and 200 GB on the card was refused). Every caller asks the one rule.
+  for (const f of ['app/add-torrent.tsx', 'utils/useDownloadAdmission.ts', 'utils/assistant/toolRunner.ts']) {
+    const src = fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+    check(`${f}: the staging factor and the card's share come from admissionSpace and cardOwedOf`, /admissionSpace\(/.test(src) && /cardOwedOf\(/.test(src) && !/mode === 'staging' \? 2 : 1/.test(src));
+  }
+  const share = fs.readFileSync(path.join(__dirname, '..', 'modules/maglev-engine/android/src/main/java/com/maglev/engine/share/QuickShareAdd.kt'), 'utf8');
+  // Feed matches and the share card ask the same rule as the app: EngineHost.admitNew, which judges a staged-to-card
+  // folder's card against what is still to be copied there, from the list with Kotlin's copy flags.
+  check('EngineHost.admitNew: staging factor, card share and copy flags', /Admission\.stagingFactorOf\(space\)/.test(feed) && /Admission\.cardOwedFromList\(/.test(feed) && /Admission\.spaceFor\(/.test(feed) && /val list = listTorrents\(\)/.test(feed));
+  for (const [name, src] of [['EngineHost.feedFits', feed], ['QuickShareAdd.lowSpace', share]]) {
+    check(`${name}: admission goes through EngineHost.admitNew`, /admitNew\(/.test(src) && !/if \(staged\) 2 else 1/.test(src));
+  }
   const hook = fs.readFileSync(path.join(__dirname, '..', 'utils', 'useDownloadAdmission.ts'), 'utf8');
   check('the admission hook returns the no-space body', /noSpaceBody\(/.test(hook));
   for (const f of ['app/add-download.tsx', 'app/download-options.tsx', 'components/browser/FoundDownload.tsx', 'components/browser/StreamSheet.tsx', 'components/browser/BatchSheet.tsx']) {
@@ -161,6 +192,24 @@ async function main() {
   check('lowSpaceWarning takes the downloads', /lowSpaceWarning\([^)]*downloads/.test(lowSpaceSrc.replace(/\n/g, ' ')));
   const idxSrc = fs.readFileSync(path.join(__dirname, '..', 'app', '(tabs)', 'index.tsx'), 'utf8');
   check('Transfers tab passes the downloads to lowSpaceWarning', /lowSpaceWarning\([^;]*downloads[^;]*\)/.test(idxSrc.replace(/\n/g, ' ')));
+  // A FAT32 card holds a file of 4 GiB less one byte at most; the check is per file, and only on such a card.
+  check('FAT32 card: 4 GiB - 1 fits', !tooBigForCard({ fatCard: true }, FAT32_MAX_FILE));
+  check('FAT32 card: one byte more is refused', tooBigForCard({ fatCard: true }, FAT32_MAX_FILE + 1));
+  check('not a FAT32 card: never refused for size', !tooBigForCard({ fatCard: false }, 10 * FAT32_MAX_FILE) && !tooBigForCard(null, 10 * FAT32_MAX_FILE));
+  check('FAT32 card with no known size: not refused', !tooBigForCard({ fatCard: true }, null));
+  {
+    // Add torrent holds the biggest selected file to it; the batch sheet its biggest file, not the total.
+    const addT = fs.readFileSync(path.join(__dirname, '..', 'app', 'add-torrent.tsx'), 'utf8');
+    check('Add torrent refuses a selected file too big for a FAT32 card', /tooBigForCard\(freeSpace, largestSelected\)/.test(addT));
+    const batch = fs.readFileSync(path.join(__dirname, '..', 'components', 'browser', 'BatchSheet.tsx'), 'utf8');
+    check('the batch sheet checks its biggest file', /useDownloadAdmission\([^)]*largestFile/.test(batch));
+    const kt = fs.readFileSync(path.join(__dirname, '..', 'modules/maglev-engine/android/src/main/java/com/maglev/engine/storage/Admission.kt'), 'utf8');
+    check('Kotlin keeps the same FAT32 limit', kt.includes(`FAT32_MAX_FILE = ${FAT32_MAX_FILE}L`));
+    // A copy past 4 GB onto a FAT32 card is cut off with no error, so both copies ask before writing anything.
+    const host = fs.readFileSync(path.join(__dirname, '..', 'modules/maglev-engine/android/src/main/java/com/maglev/engine/EngineHost.kt'), 'utf8');
+    check('a link download copy is refused before it starts on a FAT32 card', /val outcome = if \(tooBigForCardTree\(tree, source\.length\(\)\)\)/.test(host));
+    check('a torrent copy is refused before any file is copied to a FAT32 card', /if \(tooBigForCardTree\(tree, largest\)\) error = /.test(host));
+  }
   check('fits has no caption', admissionCaption(admit({ freeBytes: 50 * 1024 ** 3, pendingNeed: 0, stagingFactor: 1, selectionBytes: MB }), 0, 500 * MB) === null);
 
   if (failed) {

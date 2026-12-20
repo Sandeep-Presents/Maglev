@@ -41,7 +41,7 @@ use super::machine::{step, DlError, Effect, Event, Notice, PauseReason, State, M
 use super::rules::{
     backoff_delay, backups_to_delete, bare_resume_holds, classify_probe, fits, has_secret_query, is_secret_key, judge_get, overruns, Pacer,
     is_lan_host, overlap_slices, parse_content_range, slot_free, stall_floor, waiting_for_server, Headers, LanScope, ProbeInfo, ProbeVerdict, Reply, StallCheck,
-    resume_fits_space, resume_room, Admitted, Space, StallClock, SPEED_QUIET,
+    resume_fits_space, resume_room, Admitted, Space, StallClock, SPEED_QUIET, on_removable_card, card_fs_type, is_fat_type, is_known_card_type, too_big_for_card,
 };
 use super::sidecar::{complete_ranges, final_path, part_path, safe_url, sidecar_path, Segment, Sidecar};
 use super::redirect::{send_following, CookiePicker};
@@ -460,6 +460,26 @@ fn refusal_event(r: Refusal) -> Event {
     match r {
         Refusal::LanAddress => Event::LanAddress,
         Refusal::Redirect => Event::LocalRedirect,
+    }
+}
+
+/// Is `folder` on a removable card formatted FAT32 (`rules::card_is_fat`)? Reads the mount table; false when it
+/// can't be read, so a card whose format is unknown is never refused.
+pub fn card_fat(folder: &Path) -> bool {
+    if !on_removable_card(folder) {
+        return false;
+    }
+    let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else {
+        return false;
+    };
+    match card_fs_type(folder, &mounts) {
+        Some(kind) => {
+            if !is_known_card_type(kind) {
+                warn!("card file system not known: {kind}");
+            }
+            is_fat_type(kind)
+        }
+        None => false,
     }
 }
 

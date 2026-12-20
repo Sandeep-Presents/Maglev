@@ -94,6 +94,8 @@ data class Governance(
  */
 object EngineHost {
     private const val TAG = "MaglevEngine"
+    /** Where "Move to phone storage" puts a file, as the app names it. */
+    private const val MOVED_FOLDER_NAME = "Download/Maglev"
     const val PREFS = "maglev_engine"
     private const val KEY_FGS_TIMEOUT = "fgs_timeout"
     private const val KEY_WANTED = "service_wanted"
@@ -303,6 +305,16 @@ object EngineHost {
 
     private val copying = ConcurrentHashMap.newKeySet<String>()
     private val copyFailedAt = ConcurrentHashMap<String, Long>()
+    /**
+     * Why a copy failed, when the folder's drive is the reason: `too_big` (FAT32 stops at 4 GB) or `card_full`. Rows
+     * carry it as `copy_failed_reason`, so the app names the cause instead of asking to pick the folder again.
+     */
+    private val copyFailedWhy = ConcurrentHashMap<String, String>()
+    /**
+     * Copies the folder can never hold (too big for its card's format), with the folder they failed in. They are not
+     * tried again every [COPY_RETRY_MS]: each try would write up to 4 GB to the card for nothing. Another folder tries.
+     */
+    private val copyGaveUp = ConcurrentHashMap<String, String>()
     /** When a finished staged download was first seen waiting for a copy that has not started. */
     private val copyPendingSince = ConcurrentHashMap<String, Long>()
     private val safSweepStarted = AtomicBoolean(false)
@@ -1282,7 +1294,8 @@ object EngineHost {
         val stagingTree = c?.let { StorageManager.customUri(it) }
         // No custom folder means nothing waits for a copy, so a leftover grace timer must not carry over to a later folder.
         if (stagingTree == null) copyPendingSince.clear()
-        if (missingDownloads.isEmpty() && !hasFb && copyFailedAt.isEmpty() && stagingTree == null) return res
+        val hasMoved = c != null && StorageManager.hasAnyMoved(c)
+        if (missingDownloads.isEmpty() && !hasFb && copyFailedAt.isEmpty() && stagingTree == null && !hasMoved) return res
         val out = LinkedHashMap(res)
         if (res["downloads"] != null) {
             out["downloads"] = Json.list(res["downloads"]).map { d ->
@@ -1290,7 +1303,8 @@ object EngineHost {
                 val missing = d["state"] == "finished" && id != null && missingDownloads.contains(id)
                 val fallback = hasFb && id != null && c != null && StorageManager.hasSortFallback(c, DL_PREFIX + id)
                 // The file finished but the move into the chosen folder failed; it waits in app storage for a retry.
-                val failedBefore = d["state"] == "finished" && id != null && copyFailedAt.containsKey(DL_PREFIX + id)
+                val failedBefore = d["state"] == "finished" && id != null &&
+                    (copyFailedAt.containsKey(DL_PREFIX + id) || (c != null && gaveUp(c, DL_PREFIX + id, stagingTree)))
                 // Finished in app storage, the move into the folder not done yet. Without this the row reads Done for the
                 // seconds the copy takes, and then flips to "Couldn't save" when the copy fails.
                 val awaitingCopy = !failedBefore && d["state"] == "finished" && id != null && c != null && stagingTree != null &&
@@ -1301,11 +1315,22 @@ object EngineHost {
                 if (!awaitingCopy && id != null) copyPendingSince.remove(DL_PREFIX + id)
                 val copyFailed = failedBefore || stuck
                 val copyPending = awaitingCopy && !stuck
-                if (missing || fallback || copyFailed || copyPending) {
+                // Moved to phone storage: the row names where the file is now, not the staging folder its record keeps.
+                val moved = if (hasMoved && id != null && d["state"] == "finished") {
+                    StorageManager.movedTo(c!!, DL_PREFIX + id)?.let { File(it) }?.takeIf { it.isFile }
+                } else {
+                    null
+                }
+                if (missing || fallback || copyFailed || copyPending || moved != null) {
                     LinkedHashMap(d).also {
+                        if (moved != null) {
+                            it["folder"] = moved.parent
+                            it["name"] = moved.name
+                        }
                         if (missing) it["file_missing"] = true
                         if (fallback) it["sort_fallback"] = true
                         if (copyFailed) it["copy_failed"] = true
+                        if (copyFailed) id?.let { k -> copyFailedWhy[DL_PREFIX + k] }?.let { w -> it["copy_failed_reason"] = w }
                         if (copyPending) it["copy_pending"] = true
                     }
                 } else {
@@ -1313,15 +1338,21 @@ object EngineHost {
                 }
             }
         }
-        if ((hasFb || copyFailedAt.isNotEmpty()) && c != null && res["torrents"] != null) {
+        if ((hasFb || copyFailedAt.isNotEmpty() || stagingTree != null) && c != null && res["torrents"] != null) {
             out["torrents"] = Json.list(res["torrents"]).map { t ->
                 val id = t["id"] as? String
                 val fb = hasFb && id != null && StorageManager.hasSortFallback(c, id)
-                val copyFailed = id != null && copyFailedAt.containsKey(id)
-                if (fb || copyFailed) {
+                val copyFailed = id != null && (copyFailedAt.containsKey(id) || gaveUp(c, id, stagingTree))
+                // Finished in app storage, its copy into the chosen folder still to come: the space check counts it
+                // against that folder's drive (Admission.cardOwedFromList).
+                val copyPending = !copyFailed && id != null && stagingTree != null && isFinished(t) &&
+                    (t["output_folder"] as? String)?.let { StorageManager.isStagingPath(c, it) && !StorageManager.isCopied(c, id, it, stagingTree) } == true
+                if (fb || copyFailed || copyPending) {
                     LinkedHashMap(t).also {
                         if (fb) it["sort_fallback"] = true
                         if (copyFailed) it["copy_failed"] = true
+                        if (copyFailed) id?.let { k -> copyFailedWhy[k] }?.let { w -> it["copy_failed_reason"] = w }
+                        if (copyPending) it["copy_pending"] = true
                     }
                 } else {
                     t
@@ -1380,6 +1411,10 @@ object EngineHost {
     ): DownloadFileCheck.Seen {
         val folder = d["folder"] as? String ?: return DownloadFileCheck.Seen.UNKNOWN
         val name = d["name"] as? String ?: return DownloadFileCheck.Seen.UNKNOWN
+        // Moved to phone storage: that file is the one to look for.
+        StorageManager.movedTo(c, DL_PREFIX + id)?.let { File(it) }?.let { m ->
+            return DownloadFileCheck.look(c, m.parent ?: folder, m.name, null, treeCache)
+        }
         return DownloadFileCheck.look(c, folder, name, StorageManager.copiedUri(c, DL_PREFIX + id), treeCache)
     }
 
@@ -2474,7 +2509,7 @@ object EngineHost {
             if (staged != null && c != null) freeStagedAsync(c, staged.first, staged.second, StorageManager.copyNames(c, id))
             ctx?.let { StorageManager.clearCopied(it, id) }
             if (copying.contains(id)) cancelledCopies.add(id)
-            copyFailedAt.remove(id)
+            forgetCopyFailure(id)
             dropPausedByAll(DownloadNoticeModel.keyOfTorrent(id))
             dropFinishedNotice(DownloadNoticeModel.keyOfTorrent(id), id)
         }
@@ -2626,7 +2661,7 @@ object EngineHost {
         val c = requireCtx() ?: return Json.failure("ENGINE_UNAVAILABLE", "Module is not attached")
         if (folder != null) {
             val own = statOf(File(folder)) ?: return Json.failure("INTERNAL", "Could not read free space")
-            val direct = linkedMapOf<String, Any?>("ok" to true, "path" to folder, "freeBytes" to own.first, "totalBytes" to own.second, "mode" to "direct")
+            val direct = linkedMapOf<String, Any?>("ok" to true, "path" to folder, "freeBytes" to own.first, "totalBytes" to own.second, "mode" to "direct", "fatCard" to fatCardAt(folder))
             // Work staged for the chosen folder still has to be copied there, which may be this very folder's drive.
             val active = StorageManager.activeTarget(c)
             if (active.mode == "staging") {
@@ -2651,7 +2686,16 @@ object EngineHost {
             m["stagingRoot"] = t.path
             m["targetPath"] = tree
         }
+        // Where the files end up: the chosen folder when staged, else the folder written to.
+        m["fatCard"] = fatCardAt(if (t.mode == "staging") m["targetPath"] as? String else t.path)
         return m
+    }
+
+    /** Whether [path] is on a FAT32 card ([Admission.cardIsFat]); false when the mount table can't be read. */
+    private fun fatCardAt(path: String?): Boolean = path != null && try {
+        Admission.cardIsFat(path, File("/proc/self/mounts").readText())
+    } catch (_: Exception) {
+        false
     }
 
     /**
@@ -3048,6 +3092,11 @@ object EngineHost {
             }
         }
         val res = call { NativeCore.nativeMoveStorage(id, dest) }
+        // Out of app storage, a copy into the picked folder that failed is no longer owed: the row stops saying so.
+        if (isOk(res)) {
+            forgetCopyFailure(id)
+            Notifications.cancel(c, Notifications.copyFailedId(id))
+        }
         pollNow()
         return res
     }
@@ -3396,6 +3445,37 @@ object EngineHost {
     }
 
     /**
+     * The app's admission check for a new selection of [selection] bytes, for feed matches and the share card: free
+     * space less the storage rule's reserve (`StorageGuard.shareCardFree`, as the app's `admissionFree`), what other
+     * downloads still need, and, when staged to an SD card, the card judged on its own against what is still to be
+     * copied there (`Admission.cardOwedFromList`, `Admission.spaceFor`). The outcome and the pending need it used, or
+     * null when free space can't be read.
+     */
+    fun admitNew(selection: Long, largestFile: Long? = selection): NewAdmission? {
+        val space = freeSpace()
+        if (!isOk(space)) return null
+        // A FAT32 card can never hold a file over 4 GB: refused here, not after 4 GB were written or copied.
+        if (Admission.tooBigForCard(largestFile, space["fatCard"] == true)) {
+            return NewAdmission(Admission.Outcome(Admission.Result.DoesntFit, selection, 0L, 0L), 0L, tooBigForCard = true)
+        }
+        val total = Json.long(space["totalBytes"])
+        val phone = com.maglev.engine.service.StorageGuard.shareCardFree(Json.long(space["freeBytes"]), total)
+        val card = if (space["mode"] == "staging") (space["targetFreeBytes"] as? Number)?.toLong()?.let {
+            com.maglev.engine.service.StorageGuard.shareCardFree(it, total)
+        } else null
+        // The list with Kotlin's copy flags: a staged file waiting for its copy still owes the card its size.
+        val list = listTorrents()
+        // Torrents and link downloads both still need space.
+        val pending = if (isOk(list)) Admission.pendingNeedFromList(list) else 0L
+        val owed = if (isOk(list)) Admission.cardOwedFromList(list, space["stagingRoot"] as? String, space["targetPath"] as? String) else 0L
+        val sp = Admission.spaceFor(Admission.stagingFactorOf(space), phone, card, pending, owed)
+        return NewAdmission(Admission.admit(sp.free, sp.pending, sp.factor, selection), sp.pending)
+    }
+
+    /** [admitNew]'s answer: the outcome, the pending need it used, and whether a file is too big for a FAT32 card. */
+    data class NewAdmission(val outcome: Admission.Outcome, val pending: Long, val tooBigForCard: Boolean = false)
+
+    /**
      * Admission check for a feed match. Reads the size from the torrent's metadata; a source
      * whose size cannot be read in time (a magnet with no peers yet) is let through, as it was before.
      */
@@ -3403,17 +3483,8 @@ object EngineHost {
         val meta = resolveMetadata(source, FEED_RESOLVE_MS)
         if (!isOk(meta)) return true
         val selection = Json.long(meta["total_bytes"])
-        val space = freeSpace()
-        if (!isOk(space)) return true
-        val staged = space["mode"] == "staging"
-        val ownFree = Json.long(space["freeBytes"])
-        val free = if (staged) (space["targetFreeBytes"] as? Number)?.toLong()?.coerceAtMost(ownFree) ?: ownFree else ownFree
-        val list = call { NativeCore.nativeListTorrents() }
-        // Torrents and link downloads both still need space.
-        val pending = if (isOk(list)) Admission.pendingNeedFromList(list) else 0L
-        // Less the storage rule's reserve, as the share card and the app do, so a feed match isn't paused at once.
-        val usable = com.maglev.engine.service.StorageGuard.shareCardFree(free, Json.long(space["totalBytes"]))
-        val out = Admission.admit(usable, pending, if (staged) 2 else 1, selection)
+        val largest = Json.list(meta["files"]).maxOfOrNull { Json.long(it["length"]) } ?: selection
+        val (out, _) = admitNew(selection, largest) ?: return true
         if (out.result == Admission.Result.DoesntFit) Log.i(TAG, "feed match does not fit: need ${out.need}, budget ${out.budget}")
         return out.result != Admission.Result.DoesntFit
     }
@@ -3946,7 +4017,7 @@ object EngineHost {
         val key = DL_PREFIX + id
         StorageManager.clearCopied(c, key)
         mediaScanned.remove(key)
-        copyFailedAt.remove(key)
+        forgetCopyFailure(key)
         val res = call { NativeCore.nativeRetryDownload(id, false) }
         if (isOk(res)) missingDownloads.remove(id)
         pollNow()
@@ -3997,6 +4068,8 @@ object EngineHost {
     private fun removeDownload(id: String, deleteFiles: Boolean, onlyUnfinished: Boolean): Map<String, Any?> {
         // The document this download's copy created, read before the marker goes. Delete file removes only it.
         val copyUri = if (deleteFiles && !onlyUnfinished) ctx?.let { StorageManager.copiedUri(it, DL_PREFIX + id) } else null
+        // The file "Move to phone storage" put in Download/Maglev, which Rust no longer knows about.
+        val movedFile = if (deleteFiles && !onlyUnfinished) ctx?.let { StorageManager.movedTo(it, DL_PREFIX + id) } else null
         val markKey = DownloadNoticeModel.keyOfDownload(id)
         val res = clearedFirst(markKey) {
             if (onlyUnfinished) call { NativeCore.nativeCancelDownload(id) } else call { NativeCore.nativeRemoveDownload(id, deleteFiles) }
@@ -4006,6 +4079,8 @@ object EngineHost {
             ctx?.let { c -> Mp3Converter.deleteCover(c, coverByDownload.remove(id)) }
             val key = DL_PREFIX + id
             ctx?.let { StorageManager.clearCopied(it, key) }
+            ctx?.let { StorageManager.clearMovedTo(it, key) }
+            if (movedFile != null && !File(movedFile).delete()) Log.w(TAG, "could not delete the moved file")
             // Delete file also removes the copy in the chosen folder.
             if (copyUri != null) {
                 try { ctx?.let { SafStorageManager.deleteDocument(it, android.net.Uri.parse(copyUri)) } }
@@ -4015,7 +4090,7 @@ object EngineHost {
                 cancelledCopies.add(key)
                 if (deleteFiles) deleteCopyTargets.add(key)
             }
-            copyFailedAt.remove(key)
+            forgetCopyFailure(key)
             copyPendingSince.remove(key)
             mediaScanned.remove(key)
             missingDownloads.remove(id)
@@ -4277,6 +4352,7 @@ object EngineHost {
             if (!StorageManager.isStagingPath(c, folder) || StorageManager.isCopied(c, id, folder, treeStr)) continue
             val failedAt = copyFailedAt[id]
             if (failedAt != null && SystemClock.elapsedRealtime() - failedAt < COPY_RETRY_MS) continue
+            if (gaveUp(c, id, treeStr)) continue
             if (!copying.add(id)) continue
             ioScope.launch {
                 try {
@@ -4299,7 +4375,10 @@ object EngineHost {
         // Where an earlier run of this copy saved each file. Only those files may be skipped or replaced.
         // A record made for another folder is not used here: a same-named file in this folder is the user's.
         val earlier = StorageManager.copiedFilesIn(c, id, treeStr) ?: emptyMap()
-        for (f in Json.list(detail["files"])) {
+        // Checked for every file before any is copied, so a card never gets half a torrent it can't finish.
+        val largest = Json.list(detail["files"]).filter { it["included"] != false }.maxOfOrNull { Json.long(it["length"]) } ?: 0L
+        if (tooBigForCardTree(tree, largest)) error = com.maglev.engine.storage.SafCopyTemp.TOO_BIG
+        for (f in if (error == null) Json.list(detail["files"]) else emptyList()) {
             val rel = f["path"] as? String ?: continue
             if (f["included"] == false) continue
             if (Json.long(f["progress_bytes"]) < Json.long(f["length"])) { error = "Not all files are complete yet"; break }
@@ -4329,6 +4408,9 @@ object EngineHost {
                 StorageManager.markSortFallback(c, id)
                 forceEmit = true
             }
+            copyFailedWhy.remove(id)
+            copyGaveUp.remove(id)
+            StorageManager.clearCopyTooBig(c, id)
             if (copyFailedAt.remove(id) != null) Notifications.cancel(c, Notifications.copyFailedId(id))
             lastCopyError = null
             // Only when the tree resolves to a real path. Otherwise the document provider indexes it itself.
@@ -4338,9 +4420,10 @@ object EngineHost {
             }
         } else {
             val firstFailure = copyFailedAt.put(id, SystemClock.elapsedRealtime()) == null
+            noteCopyFailure(id, tree, error)
             lastCopyError = error
             forceEmit = true
-            if (firstFailure) announceCopyFailed(c, DownloadNoticeModel.keyOfTorrent(id), id, (detail["snapshot"] as? Map<*, *>)?.get("name") as? String ?: id)
+            if (firstFailure) announceCopyFailed(c, DownloadNoticeModel.keyOfTorrent(id), id, (detail["snapshot"] as? Map<*, *>)?.get("name") as? String ?: id, copyFailedWhy[id])
         }
         emitStorageStatus()
     }
@@ -4365,6 +4448,7 @@ object EngineHost {
             if (!StorageManager.isStagingPath(c, folder) || StorageManager.isCopied(c, key, folder, treeStr)) continue
             val failedAt = copyFailedAt[key]
             if (failedAt != null && SystemClock.elapsedRealtime() - failedAt < COPY_RETRY_MS) continue
+            if (gaveUp(c, key, treeStr)) continue
             if (!copying.add(key)) continue
             ioScope.launch {
                 try {
@@ -4386,7 +4470,11 @@ object EngineHost {
     ) {
         val source = File(folder, name)
         // Always a new file in the user's folder (a free name when `name` is taken); never an existing one.
-        val outcome = SafStorageManager.copyNewFileIntoTree(c, tree, name, source, pendingKey = key, subfolder = sortedInto)
+        val outcome = if (tooBigForCardTree(tree, source.length())) {
+            SafStorageManager.CopyOutcome(com.maglev.engine.storage.SafCopyTemp.TOO_BIG, null, null)
+        } else {
+            SafStorageManager.copyNewFileIntoTree(c, tree, name, source, pendingKey = key, subfolder = sortedInto)
+        }
         val error = outcome.error
         if (cancelledCopies.remove(key)) {
             // Removed while copying. A failed copy already removed what it created. A complete one stays unless
@@ -4437,6 +4525,9 @@ object EngineHost {
                     }
                 }
             }
+            copyFailedWhy.remove(key)
+            copyGaveUp.remove(key)
+            StorageManager.clearCopyTooBig(c, key)
             if (copyFailedAt.remove(key) != null) Notifications.cancel(c, Notifications.copyFailedId(downloadId))
             lastCopyError = null
             val treePath = SafStorageManager.treeToPosixPath(tree)
@@ -4446,11 +4537,58 @@ object EngineHost {
             try { StorageManager.freeStagedDownload(c, folder, name, copiedRel) } catch (t: Throwable) { Log.w(TAG, "staged cleanup failed", t) }
         } else {
             val firstFailure = copyFailedAt.put(key, SystemClock.elapsedRealtime()) == null
+            noteCopyFailure(key, tree, error)
             lastCopyError = error ?: "Copy failed"
             forceEmit = true
-            if (firstFailure) announceCopyFailed(c, DownloadNoticeModel.keyOfDownload(key.removePrefix(DL_PREFIX)), key.removePrefix(DL_PREFIX), name)
+            if (firstFailure) announceCopyFailed(c, DownloadNoticeModel.keyOfDownload(key.removePrefix(DL_PREFIX)), key.removePrefix(DL_PREFIX), name, copyFailedWhy[key])
         }
         emitStorageStatus()
+    }
+
+    /**
+     * True when a file of [bytes] can't go into [tree] because it is on a FAT32 card. Asked before the copy starts:
+     * through Android's file layer a write past 4 GB on such a card is cut off without an error, and the document
+     * still reports the full size, so neither EFBIG nor the size check after the copy can be relied on.
+     */
+    private fun tooBigForCardTree(tree: android.net.Uri, bytes: Long): Boolean =
+        bytes > Admission.FAT32_MAX_FILE && fatCardAt(SafStorageManager.treeToPosixPath(tree))
+
+    /** Notes why the copy of [key] into [tree] failed, when the drive is the reason ([copyFailedWhy], [copyGaveUp]). */
+    private fun noteCopyFailure(key: String, tree: android.net.Uri, error: String?) {
+        val why = when (error) {
+            com.maglev.engine.storage.SafCopyTemp.TOO_BIG -> "too_big"
+            // Only a card is called a card: a full folder on the phone keeps the general words.
+            com.maglev.engine.storage.SafCopyTemp.NO_SPACE -> if (SafStorageManager.isCardTree(tree)) "card_full" else null
+            else -> null
+        }
+        if (why != null) copyFailedWhy[key] = why else copyFailedWhy.remove(key)
+        // Too big never fits this folder; a full card can be cleared, so that one is tried again.
+        if (why == "too_big") copyGaveUp[key] = tree.toString() else copyGaveUp.remove(key)
+        // Saved too, so a restart neither copies it again nor says so again.
+        ctx?.let { if (why == "too_big") StorageManager.markCopyTooBig(it, key, tree.toString()) else StorageManager.clearCopyTooBig(it, key) }
+    }
+
+    /**
+     * True when the copy of [key] into [treeStr] was given up as too big for the card, in this run or before a restart.
+     * The saved mark ([StorageManager.markCopyTooBig]) restores the in-memory ones after a restart, so the row says why
+     * at once and the sweep does not try again.
+     */
+    private fun gaveUp(c: Context, key: String, treeStr: String?): Boolean {
+        if (treeStr == null) return false
+        if (copyGaveUp[key] == treeStr) return true
+        if (StorageManager.copyTooBigTree(c, key) != treeStr) return false
+        copyGaveUp[key] = treeStr
+        copyFailedWhy[key] = "too_big"
+        copyFailedAt.putIfAbsent(key, SystemClock.elapsedRealtime())
+        return true
+    }
+
+    /** A removed or retried item starts with no copy failure. */
+    private fun forgetCopyFailure(key: String) {
+        copyFailedAt.remove(key)
+        copyFailedWhy.remove(key)
+        copyGaveUp.remove(key)
+        ctx?.let { StorageManager.clearCopyTooBig(it, key) }
     }
 
     /**
@@ -4458,9 +4596,9 @@ object EngineHost {
      * wrong, so it goes (or is never announced) and a notice that says what happened takes its place. Told once per
      * run of failures; the retries stay quiet.
      */
-    private fun announceCopyFailed(c: Context, key: String, id: String, name: String) {
+    private fun announceCopyFailed(c: Context, key: String, id: String, name: String, why: String? = null) {
         dropFinishedNotice(key, id)
-        Notifications.notifyCopyFailed(c, id, name)
+        Notifications.notifyCopyFailed(c, id, name, why, key)
     }
 
     /** Resolves (outputFolder, relPath, sortedInto) for a torrent file, or null. Blocking. */
@@ -4536,10 +4674,11 @@ object EngineHost {
         // Once the file was copied into the user's folder (maybe under a free name) the staged one is gone: open the
         // document Maglev created, by its URI.
         val copyUri = StorageManager.copiedUri(c, DL_PREFIX + id)
-        val result = if (copyUri != null && !File(folder, name).exists()) {
+        val (at, file) = downloadFileOf(c, id, folder, name)
+        val result = if (copyUri != null && !File(at, file).exists()) {
             FileActions.openUri(c, android.net.Uri.parse(copyUri), name)
         } else {
-            FileActions.open(c, folder, name)
+            FileActions.open(c, at, file)
         }
         return openOutcome(result)
     }
@@ -4561,10 +4700,11 @@ object EngineHost {
         val name = d["name"] as? String
         if (folder == null || name.isNullOrEmpty()) return Json.failure("NOT_FOUND", "File not found")
         val copyUri = StorageManager.copiedUri(c, DL_PREFIX + id)
-        val err = if (copyUri != null && !File(folder, name).exists()) {
+        val (at, file) = downloadFileOf(c, id, folder, name)
+        val err = if (copyUri != null && !File(at, file).exists()) {
             FileActions.shareUri(c, android.net.Uri.parse(copyUri), name)
         } else {
-            FileActions.shareFile(c, folder, name)
+            FileActions.shareFile(c, at, file)
         }
         return if (err == null) linkedMapOf("ok" to true) else Json.failure("NOT_FOUND", err)
     }
@@ -4623,6 +4763,86 @@ object EngineHost {
         return if (err == null) linkedMapOf("ok" to true) else Json.failure("NOT_FOUND", err)
     }
 
+    /**
+     * "Move to phone storage" for a finished file whose copy into the picked folder can never land (too big for the
+     * card's format, `copy_failed_reason: too_big`). It sits in app storage, which Android 11 and later hide from
+     * file managers and which goes when Maglev is uninstalled. A link download's file is renamed into the default
+     * Download/Maglev (a copy, then the original removed, when Android refuses the rename out of app storage, which
+     * takes about a minute for 4 GB) and its record keeps
+     * naming the staging folder: Open, Share, the file check and Delete file follow [StorageManager.movedTo]. A
+     * torrent moves with [moveStorage], so it keeps seeding from there. The picked folder stays for later downloads.
+     * Errors: NOT_FOUND, INVALID_STATE (not finished), UNSUPPORTED
+     * (Download/Maglev can't be written), INTERNAL (the move failed; the file stays where it was).
+     */
+    fun moveToPhoneStorage(id: String): Map<String, Any?> {
+        val c = requireCtx() ?: return Json.failure("ENGINE_UNAVAILABLE", "Module is not attached")
+        val res = call { NativeCore.nativeListTorrents() }
+        if (!isOk(res)) return res
+        val (dir, fallback) = StorageManager.resolveDefaultDownloadDir(c)
+        if (fallback) return Json.failure("UNSUPPORTED", "Maglev can't write to Download/Maglev on this phone.")
+        val d = Json.list(res["downloads"]).firstOrNull { it["id"] == id }
+        if (d == null) {
+            if (Json.list(res["torrents"]).none { it["id"] == id }) return Json.failure("NOT_FOUND", "That download isn't in your list")
+            val moved = moveStorage(id, mapOf("kind" to "default"))
+            return if (isOk(moved)) linkedMapOf("ok" to true, "folder" to MOVED_FOLDER_NAME) else moved
+        }
+        if (d["state"] != "finished") return Json.failure("INVALID_STATE", "This download isn't finished yet")
+        val folder = d["folder"] as? String
+        val name = d["name"] as? String
+        if (folder == null || name.isNullOrEmpty()) return Json.failure("NOT_FOUND", "File not found")
+        val key = DL_PREFIX + id
+        val src = File(folder, name)
+        if (!src.isFile) return Json.failure("NOT_FOUND", "That file isn't there any more.")
+        val dest = freeFileIn(dir, name)
+        val moved = try {
+            src.renameTo(dest) || run {
+                // A rename refused by the storage layer: copy, check the size, then remove the original.
+                src.inputStream().use { input -> dest.outputStream().use { input.copyTo(it, 1 shl 20) } }
+                if (dest.length() == src.length()) {
+                    src.delete()
+                    true
+                } else {
+                    dest.delete()
+                    false
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "move to phone storage failed (${t.javaClass.simpleName})")
+            dest.delete()
+            false
+        }
+        if (!moved) return Json.failure("INTERNAL", "Couldn't move the file. It's still in Maglev.")
+        StorageManager.markMovedTo(c, key, dest.absolutePath)
+        // Its copy into the picked folder is settled: the sweep leaves it, and the row is a plain finished one.
+        StorageManager.customUri(c)?.let { StorageManager.markCopied(c, key, folder, it) }
+        forgetCopyFailure(key)
+        Notifications.cancel(c, Notifications.copyFailedId(id))
+        try { scanPaths(c, dir.absolutePath, listOf(dest.name)) } catch (t: Throwable) { Log.w(TAG, "media scan failed", t) }
+        pollNow()
+        return linkedMapOf("ok" to true, "folder" to MOVED_FOLDER_NAME, "name" to dest.name)
+    }
+
+    /** A name for [name] in [dir] that no file there has yet: "name (1).ext", "name (2).ext"… */
+    private fun freeFileIn(dir: File, name: String): File {
+        var f = File(dir, name)
+        if (!f.exists()) return f
+        val dot = name.lastIndexOf('.').takeIf { it > 0 } ?: name.length
+        val base = name.substring(0, dot)
+        val ext = name.substring(dot)
+        var n = 1
+        while (f.exists()) f = File(dir, "$base ($n)$ext").also { n++ }
+        return f
+    }
+
+    /**
+     * A link download's file where it really is: where "Move to phone storage" put it, when it is there, else its record's
+     * folder. (folder, name).
+     */
+    private fun downloadFileOf(c: Context, id: String, folder: String, name: String): Pair<String, String> {
+        val moved = StorageManager.movedTo(c, DL_PREFIX + id)?.let { File(it) }
+        return if (moved != null && moved.isFile) (moved.parent ?: folder) to moved.name else folder to name
+    }
+
     /** Opens the folder of a link download in any state. Same result shape as [openFolder]. */
     fun openDownloadFolder(id: String): Map<String, Any?> {
         val c = requireCtx() ?: return Json.failure("ENGINE_UNAVAILABLE", "Module is not attached")
@@ -4632,7 +4852,7 @@ object EngineHost {
             ?: return Json.failure("NOT_FOUND", "That download isn't in your list")
         val folder = d["folder"] as? String
         if (folder.isNullOrEmpty()) return Json.failure("NOT_FOUND", "Folder not found")
-        val err = FileActions.openFolder(c, folder)
+        val err = FileActions.openFolder(c, downloadFileOf(c, id, folder, d["name"] as? String ?: "").first)
         return if (err == null) linkedMapOf("ok" to true) else Json.failure("NOT_FOUND", err)
     }
 
