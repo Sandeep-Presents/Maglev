@@ -59,6 +59,13 @@ A check can belong to more than one area. `--list` shows the areas.
 
 Speed: `tsc` takes about eight seconds and is the slowest. `test-browser-found-files` and `test-p3-reality-contracts` take about a second each. Every other check runs in under a second on a laptop. All of them in a row take about 30 seconds, and four at a time (the default) take 10 to 15.
 
+### Duplicate link decisions
+
+Run `node scripts/test-download-duplicates.js` for the choice list, mock and entry points.
+Run `node scripts/test-engine-restart.js` for automatic conflict lookups after Shut down.
+Run `node scripts/check-models.js specs/download-duplicates --jobs 1` for five safe configurations and twenty-four counterexamples. Run DownloadTreeTest for selection, restart and missing Android bindings.
+From `native/maglev-core`, run `cargo test --lib http_dl::driver::relink_tests::` for failed saves, substituted partials, restart after replacing an empty reservation, racing claims and loopback byte comparisons.
+
 ## What the checks look like
 
 There are four kinds. Knowing which one failed tells you where to look.
@@ -98,7 +105,7 @@ It skips what it cannot see on a dev machine: the compiled `.so` is gitignored, 
 
 **APK builds are opt-in on pull requests into `dev`.** The Rust Android build and **Build APK** skip on a pull request into `dev` (or any base except `main`) unless the pull request has the label `build-apk`. Adding the label starts a new run that builds the `com.maglev.pr` APK for a phone. **CI result** counts the skipped jobs as passed. Pushes to `dev` and `main`, pull requests into `main` (main requires the **Build APK** check) and the nightly run always build. A run started by hand has an `apk` input, on by default, so you can build a phone APK from any branch; turn it off to run the other jobs only. Because every label change starts a run, add `build-apk` before you push your last commit when you can.
 
-**Models** runs at the same time as the other jobs, so the APK build starts at once. A failing model still fails the run, and `CI / Models` is a required check, so the pull request can't merge; **Sign with the release key** waits for it, so nothing is signed with the release key after a failing model. On a push to `main` it is skipped when **Reuse pull request APKs** found the pull request's run (identical tree, and a pull request into `main` checks every model); when `main` builds for itself it runs every model. The release workflow runs the models only before its fallback build: reused APKs come from `main`'s successful run. The job stops after 15 minutes, and TLC stops after 5 minutes on one model.
+**Models** runs at the same time as the other jobs, so the APK build starts at once. A failing model still fails the run, and `CI / Models` is a required check, so the pull request can't merge; **Sign with the release key** waits for it, so nothing is signed with the release key after a failing model. On a push to `main` it is skipped when **Reuse pull request APKs** found the pull request's run (identical tree, and a pull request into `main` checks every model); when `main` builds for itself it runs every model. The release workflow runs the models only before its fallback build: reused APKs come from `main`'s successful run. Every model together takes about 27 minutes. The job stops after 60 minutes, and TLC stops after 5 minutes on one model unless its `.cfg` asks for more.
 
 Which models CI runs:
 
@@ -185,6 +192,26 @@ These are not part of `run-checks.js`. They need a device.
 - **Device checks** (`scripts/device/`). `test-link-faults.sh` breaks link downloads on purpose (dropped parts, short bodies, servers that refuse extra connections, no range support) and checks each file's SHA-256. `test-service-restart.sh` checks that the service comes back after Android kills the app. They run over `adb` and delete only files they made.
 - **Performance snapshot** (`scripts/perf/measure.sh <label>`). Cold start, scroll jank, idle CPU and memory on a device. Run it before and after a change you think affects speed.
 - **Assistant eval** (`npm run eval:assistant`). Runs the real Assistant code against a real model over 25 scenarios. Needs an OpenRouter key in `.env.local`. With `--fake` it uses a scripted model and needs neither a key nor a network, and CI runs that form.
+
+### Checking a browser filter upgrade
+
+Use two PR builds on the same emulator. Open Browser in the older build with
+filtering enabled and wait for the lists to compile. Install the new build over
+it with `adb install -r` so the saved engine and list texts survive. Open Browser
+again. Inspect only the filter messages for the running PR app.
+
+```sh
+adb logcat --pid="$(adb shell pidof com.maglev.pr | tr -d '\r')" -d -s MaglevFilters
+```
+
+When the adblock crate version changes, expect `FILTERS_FORMAT` for the old
+engine followed by a compile from the saved lists. The compile log appears
+before the new engine takes over. In Settings → Browser → Blocking → Filter
+lists, wait for the enabled list count to appear without an update or error.
+Stop the PR app with `adb shell am force-stop com.maglev.pr`,
+reopen Browser and run the log command again. Look for `engine loaded` with
+the saved list count. If the same version mismatch repeats, check the version
+written by the Rust engine against the locked dependency.
 
 ### Reading a PR build over adb (no screenshots)
 

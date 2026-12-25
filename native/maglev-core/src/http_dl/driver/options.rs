@@ -53,6 +53,12 @@ pub struct ExpectedHash {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct DownloadOptions {
+    pub duplicate_action: Option<String>,
+    pub duplicate_plan: Option<String>,
+    pub duplicate_tree: Option<String>,
+    pub duplicate_ticket: Option<String>,
+    pub duplicate_mime: Option<String>,
+    pub duplicate_staged: bool,
     pub name: Option<String>,
     pub folder: Option<String>,
     pub paused: bool,
@@ -62,6 +68,8 @@ pub struct DownloadOptions {
     pub down_limit_bps: Option<u64>,
     /// Allow the typed host to resolve onto the local network (after `LAN_ADDRESS`).
     pub allow_lan: bool,
+    /// Only the interactive quality sheet can offer another advertised rendition.
+    pub list_stream_qualities: bool,
     /// The page the link was found on (in-app browser). Kept as `page_url` on the record.
     pub page_url: Option<String>,
     /// A mark the caller wants kept with the download and handed back in the list, so it can find its own add again after
@@ -88,6 +96,8 @@ pub struct DownloadOptions {
     /// The debrid job that started this download, and the file it is for.
     pub debrid_job_id: Option<String>,
     pub file_key: Option<String>,
+    /// Relative torrent directory for staged copies and Open folder.
+    pub debrid_subfolder: Option<String>,
     /// `"mp3"`: decode the downloaded sound and encode it as MP3 into `<name>` (a post-step like `extract_audio`, which it
     /// implies). `"opus"`: rewrap the downloaded Opus sound into an Ogg Opus file, without re-encoding (the same kind of
     /// post-step). `"m4a"`: keep the site's AAC sound and write the title, artist, album, track number and cover into
@@ -97,6 +107,8 @@ pub struct DownloadOptions {
     /// The download was started from a video-site read (Download options, Add a link, the Quick card, a playlist queue).
     /// Kept as `from_read` on the record. Ignored by `refreshDownloadUrl`: the mark never changes after the add.
     pub from_read: bool,
+    /// Only the post queue's generated photo extension may be corrected at the first probe.
+    pub photo_suffix: bool,
     /// Kotlin gives back a link the phone's encrypted store kept (`KeptLinkStore`) to a download a restart left waiting
     /// for it, once the store opens again. `refreshDownloadUrl` then takes it only for that wait, and only for the
     /// saved scheme, host and path; anything else is refused and changes nothing.

@@ -1,3 +1,4 @@
+import type { QueueNoun } from '../utils/videoPlaylist.ts';
 import { sizeLabel } from './format.ts';
 
 /**
@@ -72,7 +73,7 @@ export const notices = {
     startDownloadFailed: "Couldn't start this download.",
     folderPickerFailed: "Couldn't open the folder picker. Try again.",
     defaultFolderFailed: "Couldn't reset the download folder. Try again.",
-    folderNotDirect: "Maglev can't save straight into that folder. Pick another one.",
+    folderNotDirect: "Can't keep access to this folder. Pick it again or choose another.",
     storageRefused: 'Storage access was refused. Files are saved in app storage instead.',
     readFileFailed: "Couldn't read that file. Pick another one.",
     removeTorrentFailed: "Couldn't remove this torrent. Try again.",
@@ -109,6 +110,20 @@ export const notices = {
       `${toName(verb)} ${toName(done)}. Couldn't finish ${toName(failed)}.`,
     allFailed: (failed: string | number, verb: string | number) => `Couldn't ${toName(verb)} ${toName(failed)}.`,
   },
+  /** app/(tabs)/search.tsx */
+  search: {
+    noTracker: "The source didn't supply a tracker.",
+    insecureLink: "This link isn't secure, so Maglev won't download it.",
+    following: (title: string | number) => `Following ${toName(title)}.`,
+    alreadyFollowing: (title: string | number) => `Already following ${toName(title)}.`,
+  },
+  /** An add from Search or Feeds that didn't go through (utils/addErrorNotice.ts). */
+  addError: {
+    duplicate: 'Already in Transfers.',
+    badLink: 'That link is not a valid torrent.',
+    failed: "Couldn't add the torrent.",
+    tryAgain: 'Try again in a moment.',
+  },
   browser: {
     popup: 'Blocked a pop-up.',
     scheme: 'Blocked a link that opens another app.',
@@ -117,6 +132,8 @@ export const notices = {
     blob: "This player streams in a way Maglev can't save.",
     /** Copying a file the page built itself (a Download or Export button). */
     fileBusy: 'Getting the file from the page.',
+    interruptedDownload: 'The page interrupted the download.',
+    retryExpired: 'Tap the file on the page again.',
     fileFailed: "Couldn't save this file from this page.",
     fileTooBig: 'This file is too big to save from a page.',
     fileNoSpace: "There isn't enough space to save this file.",
@@ -158,6 +175,8 @@ export const notices = {
   },
   addTorrent: {
     addedWaiting: 'Added. You can choose files once its details arrive.',
+    otherTorrent: "The source's file is for a different torrent. Try another result.",
+    repaired: 'Torrent details restored.',
     addFailed: 'Something went wrong. Try again.',
   },
   detail: {
@@ -183,6 +202,9 @@ export const notices = {
   storage: {
     folderUpdated: 'Download folder updated.',
     defaultFolderRestored: 'Using the default download folder.',
+    /** After Delete files, when some couldn't be shown to be Maglev's or couldn't be deleted. */
+    filesStayed: (n: number | string, folder: string) =>
+      Number(n) === 1 ? `1 file stayed in ${toName(folder)}. Delete it in a file manager.` : `${n} files stayed in ${toName(folder)}. Delete them in a file manager.`,
   },
 } as const;
 
@@ -251,6 +273,9 @@ export const SEARCH_TURN_ON_MORE = 'Turn on more sources';
 /** The button on the idle Search screen that opens Settings → Search sources. */
 export const SEARCH_ADD_SOURCES = 'Add sources';
 export const offSourcesSentence = (k: number): string => (k === 1 ? '1 more source is off.' : `${k} more sources are off.`);
+
+/** The button on empty.engineStuck, on the waiting screen and over the saved list. */
+export const RESTART_MAGLEV = 'Restart Maglev';
 
 export const empty = {
   settingsFeedRules: { title: 'No rules yet', body: 'A rule picks which new items to download.' },
@@ -338,6 +363,17 @@ export const empty = {
   },
   engineError: {
     title: "The downloader didn't start",
+  },
+  /** app/_layout.tsx, once the start outlasts the splash. A long list can take a while to load, so this is not a warning. */
+  engineStarting: {
+    title: 'Starting the downloader',
+    body: 'Loading your saved downloads.',
+  },
+  /** app/_layout.tsx and NoticeHost, when the start has gone on so long that it may never end. */
+  engineStuck: {
+    title: "The downloader hasn't started",
+    body: 'Restart Maglev to try again. Your downloads stay in the list.',
+    restartFailed: "Maglev couldn't restart. Close it from your recent apps and open it again.",
   },
   /** utils/addErrorNotice.ts, app/add-torrent.tsx, app/engine-error.tsx */
   engineStopped: {
@@ -513,6 +549,7 @@ export const noWebView = {
 };
 
 export const browserTabs = {
+  retryDownload: 'Retry',
   tabButtonLabel: (count: number | string) => `Tabs, ${count} open`,
   /** Shown in the tab button above 99. */
   tabButtonMany: ':D',
@@ -644,9 +681,12 @@ export const foundTray = {
   showHidden: (n: string | number) => `Show ${n} hidden small files`,
   hideAgain: 'Hide small files again',
   smallTag: 'Small file',
+  playing: 'Playing',
   countWithSmall: (n: string | number, small: string | number) => `${n} found on this page · ${small} small shown`,
   hideNow: (n: string | number) => `Hide ${n} small`,
   inTransfers: 'In Transfers',
+  /** A file of a batch that sits on a device the person has not allowed. A tap on the row offers to allow it. */
+  needsOk: (device: string) => `Needs your OK. It's on ${device}, a device on your network.`,
   view: 'View',
   downloading: (n: string | number) => `${n} downloading`,
   downloadingLabel: (text: string) => `${text}. Open Transfers`,
@@ -664,6 +704,12 @@ export const foundTray = {
   batchTitle: (n: string | number) => `Download ${n} files`,
   batchKnown: (size: string) => `${size} in total`,
   unknownSizes: (n: string | number) => (Number(n) === 1 ? '1 file has no known size, so it is not counted.' : `${n} files have no known size, so they are not counted.`),
+  nameField: (name: string | number) => `File name for ${name}`,
+  renameFile: (name: string | number) => `Rename ${name}`,
+  doneRenaming: 'Done renaming',
+  checking: 'Checking the files…',
+  startReady: 'Start is ready.',
+  unchecked: (n: string | number) => (Number(n) === 1 ? "Couldn't check 1 file. It may be an app." : `Couldn't check ${n} files. They may be apps.`),
   scanAgain: 'Scan again',
   scanAgainLabel: 'Forget this list and scan the page again',
   undo: 'Undo',
@@ -701,6 +747,8 @@ export const saveToCard = {
   chipByType: 'By type',
   chipMore: 'More',
   noteDefault: 'Straight into your download folder',
+  noteStaged: 'Only for this download. The full download needs space on your phone before Maglev copies it here.',
+  noteUnverified: 'Couldn’t check this folder. Check that it’s available before you download.',
   noteOnlyThis: 'Only for this download',
   noteBatchByType: 'Each file goes in its type folder',
   sheetSubtitle: 'Only for this download.',
@@ -1027,7 +1075,12 @@ export const storageCopy = {
   removeSelected: (n: number) => `Remove and delete ${n} ${n === 1 ? 'item' : 'items'}`,
   confirmTitle: 'Delete files from your phone?',
   confirmBody: (count: number, size: string) =>
-    `This removes ${count} ${count === 1 ? 'item' : 'items'} and deletes ${size} from your phone. There is no undo.`,
+    `This removes ${count} ${count === 1 ? 'item' : 'items'} and deletes up to ${size} from your phone. There is no undo.`,
+  /** Where files stayed, when the folder has no name or there is more than one (notices.storage.filesStayed). */
+  yourFolder: 'your folder',
+  yourFolders: 'your folders',
+  /** Under every question that deletes files. A picked folder can hold files saved by an earlier version, or changed since. */
+  someMayStay: "Files Maglev can't confirm it saved stay in your folder.",
   removed: (count: number) => `Removed ${count} ${count === 1 ? 'item' : 'items'}.`,
   removeFailed: "Couldn't remove everything. Try again.",
   selectNone: 'Select none',
@@ -1084,7 +1137,6 @@ export const sortByTypeCopy = {
     sortedCopiedWhenDone: 'Sorted by type. Copied here when the download finishes.',
     torrentLargestDecides: (fileName: string) => `Sorted by type. The largest file you ticked decides: ${fileName}.`,
     pickedWhenItStarts: 'Folder: picked when it starts',
-    batchSaveTo: (root: string) => `Save to ${root}, each file in its type folder.`,
     unwritableFallback: (folderName: string, rootName: string) =>
       `The ${folderName} folder can't be used, so this goes to ${rootName}.`,
   },
@@ -1108,7 +1160,7 @@ export const backupCopy = {
   last: (when: string) => `Last backup ${when}`,
   never: 'No backup yet',
   secrets: 'Passwords, API keys and tokens are never saved in a backup.',
-  notIncluded: 'Downloaded files, browsing history, chat history and the crash log are not included.',
+  notIncluded: 'Backups exclude private torrents, torrents with unknown privacy, downloaded files, browsing history, chat history and the crash log.',
   exportDone: 'Backup saved',
   /** The file name goes in the body with break points after each dash and dot, so a narrow screen wraps it between words, not inside one. */
   exportDoneName: (name: string) => name.replace(/([-.])/g, '$1\u{200b}'),
@@ -1143,6 +1195,13 @@ export const backupCopy = {
   expired: (n: number) => (n === 1 ? "1 download couldn't be restored because its link expired" : `${n} downloads couldn't be restored because their links expired`),
   signInAgain: (name: string) => `Sign in again to ${name}`,
   openDebrid: 'Open Debrid services',
+  /** A key or login that the restore left out, and why. */
+  secretRemoved: {
+    assistantKey: "The Assistant's saved key was removed, because this backup uses another provider or address. Add a key in Settings › Assistant.",
+    proxyLogin: 'The proxy username and password were removed, because this backup uses another proxy address. Add them in Settings › Network › Advanced.',
+    proxyLoginNoProxy: "The proxy username and password were removed, because this backup doesn't use a proxy. To use one again, set it up in Settings › Network › Advanced.",
+    feedKey: 'Feeds with a private key in their link need that link again, because keys are never saved in a backup. In Feeds, remove each one and add it with its full link.',
+  },
   defaultFolder: (n: number) => `${n} saved to the default folder, because the old folder isn't on this phone`,
   sortFoldersReset: (defaults: string[]) =>
     defaults.length === 1
@@ -1314,10 +1373,18 @@ export const photoCopy = {
   one: (width: number | null, height: number | null) => (width && height ? `Photo · ${width} × ${height}` : 'Photo'),
   youllGetOne: (width: number | null, height: number | null) => (width && height ? `You'll get the photo · ${width} × ${height}` : "You'll get the photo"),
   youllGetSome: (n: number) => (n === 1 ? "You'll get 1 photo" : `You'll get ${n} photos`),
-  cardAll: (n: number) => `You'll get all ${n} photos`,
   oneByOne: 'Full size, saved one after another.',
   picked: (k: number, n: number) => `${k} of ${n} picked`,
-  pickAll: 'Pick all',
+  /** A preview tile's name: its place among the post's photos (or videos) and how many there are. */
+  tileName: (kind: 'photo' | 'video', place: number, count: number) => `${kind === 'photo' ? 'Photo' : 'Video'} ${place} of ${count}`,
+  /** A tile's state, said after its name - "Photo 3 of 6, ticked". */
+  ticked: 'ticked',
+  notTicked: 'not ticked',
+  pickAll: 'Select all',
+  enlarge: (name: string) => `Enlarge ${name}`,
+  noPreview: 'No preview',
+  unknownVideo: "This video is unavailable.",
+  changed: 'The selection changed. Check your picks and tap Download again.',
   clearAll: 'Clear all',
   pickOne: 'Pick at least one photo.',
   /** The file names of a carousel: the name you type, then each photo's place in the post. */
@@ -1390,6 +1457,9 @@ export const quickShareCopy = {
   addedToQueue: 'Added to queue',
   addingToQueue: 'Adding to queue',
   added: 'Added to Maglev',
+  repair: 'Restore torrent details',
+  repairNote: 'Your folder and file choices stay the same.',
+  repaired: 'Torrent details restored.',
   addedServiceLater: 'Added to Maglev. It starts when you open the app.',
   couldNotAdd: "Couldn't add that. Try again.",
   /** A magnet sent to the default debrid service without the card. The service gets it a few seconds later, so this
@@ -1477,6 +1547,8 @@ export const quickShareCopy = {
       SITE_UPCOMING: "This video hasn't started yet",
       NETWORK: "You're offline",
       VIDEO_SITES_OUTDATED: 'Video support needs an update',
+      SITE_RESTORE_PENDING: 'Restart Maglev',
+      SITE_READER_FAILED: "Video reader couldn't start",
       SITE_JS_ENGINE_FAILED: "Can't read YouTube on this phone",
       SITE_BLOCKS_READER: 'This site is blocking Maglev',
       PLAYLIST_EMPTY: 'Nothing to download in this playlist',
@@ -1713,15 +1785,17 @@ export const longNameCopy = {
 } as const;
 // endregion long names
 
-// region star prompt
-export const starCopy = {
-  title: 'Enjoying Maglev?',
-  body: 'A star on GitHub helps other people find it.',
-  star: 'Star on GitHub',
-  notNow: 'Not now',
-  never: "Don't ask again",
+export const remindersCopy = {
+  title: 'Want occasional reminders?',
+  enable: 'Turn on reminders',
+  skip: 'Keep off',
+  body: 'Tips, updates and ways to support Maglev. At most once every 14 days. Download alerts stay the same.',
+  stop: 'Choose “Not now” twice in a row to stop reminders for good.',
+  locked: 'Off · Locked. You chose “Not now” twice. Reminders have stopped for good.',
+  blocked: 'Android has blocked these reminders.',
+  unavailable: 'Couldn’t check reminders. Try again.',
+  failed: 'Couldn’t save your choice. Try again.',
 } as const;
-// endregion star prompt
 
 // region subtitle settings. Strings shared with the sheet live in utils/subtitles/copy.ts.
 export const subtitleSettingsCopy = {
@@ -2033,6 +2107,9 @@ export const customSizeCopy = {
 
 /** Playlists: the Choose videos screen, its result list and the lines on Transfers. */
 export const PLAYLIST_COPY = {
+  chooseAgain: 'Choose again',
+  oldSelection: 'This older list saved only item positions. Open the post and choose what to download again.',
+  omittedVideos: (n: number) => `Maglev skipped ${n === 1 ? '1 unavailable video' : n + ' unavailable videos'}.`,
   title: 'Choose videos',
   reading: 'Reading the playlist…',
   readFailedTitle: "Couldn't read this playlist",
@@ -2042,6 +2119,8 @@ export const PLAYLIST_COPY = {
   back: 'Back',
   picked: (n: number, total: number) => `${n} of ${total} picked`,
   showingFirst: (shown: number, total: number) => `Showing the first ${shown} of ${total}`,
+  /** List entries the site gave no address for. The video card says the same (QuickShareText.noLinkLine). */
+  noLink: (n: number) => (n === 1 ? '1 video left out. The site gave no link to it.' : `${n} videos left out. The site gave no links to them.`),
   selectAll: 'Select all',
   clear: 'Clear',
   pickRange: 'Pick a range',
@@ -2100,7 +2179,6 @@ export const PLAYLIST_COPY = {
   dismiss: 'Dismiss',
   openJob: 'Open',
   jobWaiting: 'Waiting to start…',
-  jobReading: 'Reading the video…',
   jobAdding: 'Adding to Maglev',
   jobFailedTitle: "Couldn't add the video",
   /** On a job's banner while it waits, reads or adds: stops it. */
@@ -2113,6 +2191,7 @@ const PLAYLIST_SONGS_COPY = {
   title: 'Choose songs',
   reading: 'Reading the list…',
   readFailedTitle: "Couldn't read this list",
+  noLink: (n: number) => (n === 1 ? '1 song left out. The site gave no link to it.' : `${n} songs left out. The site gave no links to them.`),
   pickAtLeastOne: 'Pick at least one song',  download: (n: number) => `Download ${n} ${n === 1 ? 'song' : 'songs'}`,
   capNote: (limit: number, picked: number) =>
     `Only the first ${limit.toLocaleString('en-US')} of ${picked.toLocaleString('en-US')} songs are added at once. Pick the rest again afterwards.`,
@@ -2147,7 +2226,6 @@ export const signInCopy = {
   optionsRow: 'Your account',
   optionsDontUse: "Don't use",
   optionsUse: 'Use my account',
-  checkingAgain: 'Checking the video again…',
   tabBar: 'Signed in? Back to the video',
   tabNotPrivate: "This tab isn't private, so you stay signed in. Your private tabs stay private.",
   privateSignInTitle: 'Private browsing is on',
@@ -2255,7 +2333,7 @@ export const signInCopy = {
  * The title of the error card when reading a video's options fails, by what went wrong: a slow site is not an
  * unusable link, and a missing video is not an outdated reader. Other codes get the general title.
  */
-export function videoReadErrorTitle(code: string | null | undefined, post = false): string {
+export function videoReadErrorTitle(code: string | null | undefined, post = false, song = false): string {
   switch (code) {
     case 'NETWORK':
       return "You're offline";
@@ -2281,7 +2359,7 @@ export function videoReadErrorTitle(code: string | null | undefined, post = fals
     case 'STREAM_LIVE':
       return "This video isn't ready yet";
     case 'SITE_NO_VIDEO':
-      return 'No video here';
+      return post ? "Couldn't read this post" : 'No video here';
     case 'SITE_SNAPCHAT_DOWN':
       return snapchatCopy.downTitle;
     case 'SITE_SNAPCHAT_STORY':
@@ -2295,6 +2373,8 @@ export function videoReadErrorTitle(code: string | null | undefined, post = fals
       return 'Video support needs an update';
     case 'VIDEO_SITES_UNAVAILABLE':
       return "Video sites aren't available";
+    case 'SITE_READER_FAILED':
+      return "Video reader couldn't start";
     case 'SITE_JS_ENGINE_FAILED':
       return "Can't read YouTube on this phone";
     case 'SITE_BLOCKS_READER':
@@ -2302,7 +2382,7 @@ export function videoReadErrorTitle(code: string | null | undefined, post = fals
     case 'LAN_ADDRESS':
       return empty.addDownload.badLink.title;
     default:
-      // A photo post is not a video: the general title names the post instead.
+      if (song) return "Couldn't read this song";
       return post ? "Couldn't read this post" : "Couldn't read this video";
   }
 }
@@ -2670,8 +2750,8 @@ export const messageBarCopy = {
     /** Undo was tapped after the batch's window ended (or on a list that can't be undone): nothing to try again. */
     undoEnded: 'Undo has ended. The links you added stay.',
     /** A batch or playlist where everything went in: the one toast it gets. */
-    added: (n: number, batch: boolean) => {
-      const noun = batch ? 'link' : 'video';
+    added: (n: number, noun: QueueNoun, already = 0) => {
+      if (already > 0) return PLAYLIST_COPY.summary.done(n - already, n, 0, already);
       return n === 1 ? `Added 1 ${noun}.` : `Added all ${n} ${noun}s.`;
     },
   },
@@ -2679,21 +2759,21 @@ export const messageBarCopy = {
   tryAgain: 'Try again',
   openSettings: 'Open settings',
   /** A batch's or playlist's line while it is being added (the folded bar's words when it leads). One link has no count. */
-  adding: (done: number, total: number, noun: 'links' | 'videos' | null) =>
-    total === 1 ? `Adding 1 ${noun === 'videos' ? 'video' : 'link'}` : `Adding ${done} of ${total}${noun ? ` ${noun}` : ''}`,
+  adding: (done: number, total: number, noun: QueueNoun) =>
+    total === 1 ? `Adding 1 ${noun}` : `Adding ${done} of ${total} ${noun}s`,
   /**
    * What a screen reader hears when links being added start to lead the bar: the batch's size and not how many are in
    * yet, so it is said once per batch, and a new batch leading says it again.
    */
-  addingAnnounce: (total: number, noun: 'links' | 'videos') =>
-    total === 1 ? (noun === 'videos' ? 'Adding 1 video' : 'Adding 1 link') : `Adding ${total} ${noun}`,
+  addingAnnounce: (total: number, noun: QueueNoun) =>
+    `Adding ${total} ${noun}${total === 1 ? '' : 's'}`,
   /** What a screen reader hears when Boost leads the bar, the same for every Boost state: its details are in the open bar. */
   boostAnnounce: 'Boost',
   /** The muted count after the lead's words: how many more items the bar holds. */
   more: (n: number) => `+${n}`,
   /** The bar's line while the train docks. */
-  arrived: (n: number, batch: boolean) => {
-    const noun = batch ? 'link' : 'video';
+  arrived: (n: number, noun: QueueNoun, already = 0) => {
+    if (already > 0) return already === n ? `${n} already in Maglev` : `${n - already} added, ${already} already in Maglev`;
     return n === 1 ? `1 ${noun} added` : `All ${n} ${noun}s added`;
   },
   lowSpace: 'Low space',

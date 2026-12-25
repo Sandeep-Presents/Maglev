@@ -28,12 +28,15 @@ const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 // name | areas | what it covers. Areas are comma separated; `build` covers config, versions and release plumbing.
 const DESCRIPTIONS = `
 tsc|all|The whole project type-checks.
+test-plist-compat|build|The Expo Xcode dependency reads and writes XML and binary property lists.
+test-svg-selector-compat|build,ui|SVG inline styles and selector matching work with the installed CSS dependencies.
 test-abi-splits|build|APK splits and the versionCode scheme agree for every ABI.
 test-p3-reality-contracts|engine,build|Reality contracts: no simulator in release, permissions, storage, service and persistence rules.
 test-feeds|feeds|Feed rules give the same answers as the shared vectors the Kotlin side uses.
 test-rates|transfers|Speed smoothing and ETA labels.
 test-version|build|bump-version.js writes a version and versionCode that always grow.
 test-format|ui|Byte and speed formatters never print undefined or NaN.
+test-private-debrid|torrents|Private and unclassified magnets stay on the phone.
 test-trackers|torrents|Tracker address rules match the Rust tests.
 test-error-actions|engine|Each error code maps to its plain message and its action.
 test-admission|downloads|Admission vectors (start, queue or hold a download) match the Kotlin port.
@@ -59,6 +62,7 @@ test-font-style|settings,ui|Clean, Retro and Mono map every font slot to a loade
 test-browser-contract|browser,engine|Browser Kotlin view, module registration, TS binding and the bundled block list agree.
 test-browser-ui|browser|Address bar parsing, browser prefs, found-files tray and screen wiring.
 test-browser-found-files|browser|Found-files list: sizes, Clear, remove, reset on navigation, size probe limits.
+test-browser-playing|browser|Now-playing indicator on detected media icons: URL matching, StreamSniff playback, and contracts.
 test-stream-contract|engine,downloads|HLS and DASH saving: JNI names, error codes and the join-before-copy order agree across layers.
 test-route-guards|ui|Every route is inside a Stack.Protected block, so a fresh install opens onboarding.
 test-onboarding-layout|ui|Onboarding step columns keep their width, so no step renders blank.
@@ -66,6 +70,7 @@ test-service-downloads|engine,downloads|The foreground service stays up for link
 test-transfers-ui|transfers|Card status lines, link speed in the header total, clipboard links, mixed selection.
 test-add-flow|downloads,ui|Search and Browser are always-shown tiles on the add screens.
 test-add-file-filter|downloads,ui|Add-torrent file filter: path matching, folder view: tree, view, sort and selection, and screen wiring.
+test-cached-startup|engine,transfers|Saved transfers remain accessible during a slow engine start.
 test-download-native|downloads,engine|Link download native actions: open folder, completion Open, notification routing.
 test-download-gaps|downloads|Open folder everywhere, Saved to row, Clear finished, undo for link removal.
 test-add-menu|downloads,ui|Add menu sheet and the add-download rename.
@@ -104,6 +109,7 @@ test-browser-tabs-ui|browser|Tabs, link menu, pop-up card and settings on the sc
 test-browser-find|browser|Find in page and text size, Kotlin to screens.
 test-tab-swipe|browser|Address bar swipe between tabs and its pref.
 test-browser-history-ui|browser|History screens are wired to the store.
+test-sheet-dismissal|browser|Closing or retrying a sheet retires late results and canceled drags keep it open.
 test-browser-overlay|browser|Browser controls float over the page; download sheets are floating cards.
 test-speed-totals|transfers,settings|The speed totals strip is off by default and the setting persists.
 test-fdroid-repo|build|The F-Droid repo build is secret-gated, split APKs only, no keys published.
@@ -113,7 +119,7 @@ test-lists|engine|Self-updating lists: schema, serial rule, mirrors, gates, trac
 test-subtitles|subtitles|File name reading, grouping, zip choice, decoding, naming, settings.
 test-opensubtitles|subtitles|OpenSubtitles.com key/token/quota state machine, query params, matching, and error recovery.
 test-lists-native|engine|Signed lists: Kotlin signature check, conditional ad-list requests, TS binding.
-test-star-prompt|ui|Star prompt gates, outcomes, prefs and copy.
+test-star-prompt|ui|Optional reminders, consent, settings and retirement of the automatic star prompt.
 test-settings-search|settings|Every settings page has index entries, ids are unique, search finds rows.
 test-router-hook|ui|The global router is not used before the first render.
 test-about-updates|updates,ui|About stays calm; update controls live on the Updates page.
@@ -245,7 +251,7 @@ const SKIP_LINE = /^\s*⏭️?\s*SKIP:\s/;
 // A check that runs longer than this is stuck. Every check finishes in seconds; tsc takes the longest. The models
 // run one after another and grow with every feature, so they get a longer limit of their own.
 const CHECK_TIMEOUT_MS = 120 * 1000;
-const MODELS_TIMEOUT_MS = 15 * 60 * 1000;
+const MODELS_TIMEOUT_MS = 60 * 60 * 1000;
 
 function chain(script) {
   return (pkg.scripts[script] || '')

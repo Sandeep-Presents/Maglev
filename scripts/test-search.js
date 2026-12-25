@@ -568,6 +568,49 @@ async function main() {
   );
   check('answered: no note when all answered', ans.unansweredNote(ans.tallySources([stt('done'), stt('empty')])) === '');
 
+  // A reply that never ends, with no length stated: each reader stops at its own limit and ends the request.
+  console.log('\n[readers] an endless reply is dropped at the limit');
+  {
+    const { httpText } = await import('../utils/search/http.ts');
+    const { fetchTorrentBytes } = await import('../utils/search/torrentFile.ts');
+    const { httpBytes } = await import('../utils/subtitles/http.ts');
+    const MB = 1024 * 1024;
+    const piece = new Uint8Array(MB);
+    // Ends at 64 MB so a reader with no cap fails the check instead of the machine.
+    let taken = 0;
+    let signal = null;
+    const calls = installFetch({
+      'example.test': (_u, init) => {
+        signal = init.signal;
+        return new Response(new ReadableStream({ pull: (c) => (taken < 64 * MB ? ((taken += MB), c.enqueue(piece)) : c.close()) }));
+      },
+    });
+    const open = () => new AbortController().signal;
+    for (const [name, limit, message, read] of [
+      ['search', 32, 'Unexpected response', () => httpText('https://example.test/a', { signal: open(), accept: '*/*' })],
+      ['torrent', 8, 'Torrent file is too large', () => fetchTorrentBytes('https://example.test/a.torrent', open(), 't')],
+      ['subtitle', 32, 'The file is too large', () => httpBytes('https://example.test/a.srt', { signal: open() })],
+    ]) {
+      taken = 0;
+      const error = await read().then(() => null, (e) => e);
+      check(`readers: ${name} stops at ${limit} MB`, error?.message === message && taken <= (limit + 3) * MB, `${error?.message}, ${taken / MB} MB`);
+      check(`readers: ${name} ends the request`, signal?.aborted === true);
+    }
+    check('readers: one request each', calls.length === 3);
+
+    // The list and catalog fetches hand over text: past the limit it is empty, which no signature or catalog check accepts.
+    const { cappedTextFetch } = await import('../utils/guardedFetch.ts');
+    taken = 0;
+    const big = await cappedTextFetch('https://example.test/list', { signal: open() }, 512 * 1024);
+    const text = await big.text();
+    check('readers: a list stops at 512 KB, reads as empty and ends the request', text === '' && taken <= 3 * MB && signal?.aborted === true, `${text.length} characters, ${taken / MB} MB`);
+    installFetch({ 'example.test': () => new Response('{"serial":1,"name":"é"}', { status: 200, headers: { 'x-a': 'b' } }) });
+    const small = await cappedTextFetch('https://example.test/list', {}, 512 * 1024);
+    check('readers: a small list is read whole', small.ok && small.status === 200 && small.headers.get('x-a') === 'b' && (await small.text()) === '{"serial":1,"name":"é"}');
+    const wired = (p) => require('fs').readFileSync(require('path').join(__dirname, '..', p), 'utf8');
+    check('readers: the lists and the filter catalog use it', /cappedTextFetch\(url,[^\n]*SOURCES_MAX_BYTES\)/.test(wired('utils/lists/index.ts')) && /cappedTextFetch\(url,[^\n]*FEED_MAX_BYTES\)/.test(wired('utils/filters/index.ts')));
+  }
+
   console.log(`\n${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 }

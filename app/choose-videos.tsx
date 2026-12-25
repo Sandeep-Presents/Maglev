@@ -7,7 +7,7 @@ import { ThemeColors, radius, spacing, touch, type } from '../constants/theme';
 import { haptic } from '../constants/haptics';
 import { PLAYLIST_COPY as C, playlistCopy, linkBatchCopy as BC, signInCopy, videoReadErrorTitle } from '../constants/copy';
 import { ArrivalSlide, useArrival } from '../components/ui/ArrivalSlide';
-import { Button, EmptyBlock, ListRow, MorphButton, PressableScale, ProgressBar, Screen, Sheet, TextField, Toggle, useMorphSettle } from '../components/ui';
+import { Button, EmptyBlock, ListRow, MorphButton, PressableScale, ProgressBar, Screen, Sheet, TextField, Toggle, useMorphSettle, useNarrowText } from '../components/ui';
 import { SignInErrorBlock } from '../components/videoSites/SignInBlock';
 import { isSignInCode } from '../utils/signIn';
 import { ChipGroup } from '../components/settings/SettingsParts';
@@ -17,7 +17,7 @@ import { isMusicLink, isVideoSiteErrorCode, videoSiteErrorAction, videoSiteError
 import { openBrowser } from '../utils/browser/openBrowser';
 import {
   PLAYLIST_QUALITIES, addedCount, alreadyCount, buildVideoPlaylistInfo, canTryWithAccount, defaultPlaylistQuality, needAccountCount, entryResultLabel, formatPlaylistDuration,
-  blocksRetry, notAddedCount, playlistNumber, rangeIndexes, retryableEntries, type PlaylistQuality, type VideoPlaylistEntry,
+  blocksRetry, notAddedCount, reselectPost, playlistNumber, rangeIndexes, retryableEntries, type PlaylistQuality, type VideoPlaylistEntry,
 } from '../utils/videoPlaylist';
 import { batchDone, listStoppedLine } from '../components/transfers/useVideoWork';
 
@@ -35,7 +35,7 @@ const QUALITY_OPTIONS = PLAYLIST_QUALITIES.map((q) => ({ value: q, label: C.qual
  * ones to the queue in Kotlin and moves to `?queue=<id>`, which shows the queue's progress and, once it ends, its results.
  */
 export default function ChooseVideosScreen() {
-  const params = useLocalSearchParams<{ url?: string; queue?: string }>();
+  const params = useLocalSearchParams<{ url?: string; queue?: string; private?: string }>();
   const router = useRouter();
   const close = useCallback(() => {
     if (router.canGoBack()) router.back();
@@ -44,7 +44,7 @@ export default function ChooseVideosScreen() {
   const queueId = typeof params.queue === 'string' ? params.queue : '';
   const url = typeof params.url === 'string' ? params.url.trim() : '';
   if (queueId) return <QueueView id={queueId} onClose={close} />;
-  return <PickerView url={url} onClose={close} />;
+  return <PickerView privateOpen={params.private === '1'} url={url} onClose={close} />;
 }
 
 // ---------- Picker ----------
@@ -69,7 +69,7 @@ const RowThumb = React.memo(function RowThumb({ uri, style }: { uri: string | nu
   );
 });
 
-function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
+function PickerView({ url, privateOpen, onClose }: { url: string; privateOpen: boolean; onClose: () => void }) {
   // A music site's album or set is songs: the words say so there, and stay "videos" on video sites.
   const C = playlistCopy(isMusicLink(url));
   const { colors } = useTheme();
@@ -88,6 +88,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
   const [title, setTitle] = useState('');
   const [entries, setEntries] = useState<VideoPlaylistEntry[]>([]);
   const [total, setTotal] = useState<number | null>(null);
+  const [noLink, setNoLink] = useState(0);
   const [more, setMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [moreFailed, setMoreFailed] = useState(false);
@@ -133,6 +134,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
     setAccountSite(null);
     const readId = newReadId();
     readIdRef.current = readId;
+    if (!privateOpen) void maglevEngine.noteNewsUse('video');
     const res = await maglevEngine.videoSitesResolvePlaylist(url, 1, readId, mode);
     if (readIdRef.current === readId) readIdRef.current = null;
     if (mine !== token.current) return;
@@ -160,6 +162,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
     setTitle(info.title);
     setEntries(info.entries);
     setTotal(info.total);
+    setNoLink(info.noLink);
     setMore(info.truncated);
     setMoreFailed(false);
     setPicked(new Set(info.entries.filter((e) => !e.unavailable).map((e) => e.url)));
@@ -178,7 +181,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
       }
     }
     setPhase('ready');
-  }, [url, stopRead]);
+  }, [url, stopRead, privateOpen]);
 
   useEffect(() => {
     void read();
@@ -218,6 +221,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
       for (const e of fresh) if (!e.unavailable) next.add(e.url);
       return next;
     });
+    setNoLink((n) => n + info.noLink);
     setMore(info.truncated);
   };
 
@@ -281,6 +285,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
       title,
       pageUrl: url,
       quality: chosen,
+      ...(privateOpen ? { noSite: true } : {}),
       ...(prefs.playlistFolders && title.trim() ? { subfolder: title.trim() } : {}),
       // The audio settings are snapshotted now, so a change in Settings mid-queue doesn't change later videos.
       ...(chosen === 'audio' ? { audio: { audioFormat: prefs.audioFormat, audioQuality: prefs.audioQuality, mp3Bitrate: prefs.mp3Bitrate } } : {}),
@@ -361,6 +366,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
     <View style={styles.header}>
       <Text style={styles.listTitle} numberOfLines={2} accessibilityRole="header">{title}</Text>
       {more && total ? <Text style={styles.meta}>{C.showingFirst(entries.length, total)}</Text> : null}
+      {noLink > 0 ? <Text style={styles.meta}>{C.noLink(noLink)}</Text> : null}
       <Text style={styles.count} accessibilityLiveRegion="polite">{C.picked(count, entries.length)}</Text>
       <View style={styles.actions}>
         <Button label={C.selectAll} variant="secondary" onPress={selectAll} />
@@ -392,7 +398,7 @@ function PickerView({ url, onClose }: { url: string; onClose: () => void }) {
           return (
             <ArrivalSlide index={arriving ? index : undefined}>
             <View style={styles.row}>
-              <Checkbox checked={on} disabled={item.unavailable} onChange={(next) => toggle(item, next)} accessibilityLabel={`${index + 1}. ${item.title}`} />
+              <Checkbox checked={on} disabled={item.unavailable} onChange={(next) => toggle(item, next)} accessibilityLabel={[`${index + 1}. ${item.title}`, item.unavailable ? C.unavailable : dur].filter(Boolean).join(', ')} />
               <PressableScale
                 style={styles.rowPress}
                 onPress={() => toggle(item, !on)}
@@ -468,6 +474,7 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState(false);
   const reload = useRef<() => void>(() => {});
+  const narrow = useNarrowText();
 
   // A batch is also live while it waits for Wi-Fi and while it removes what Undo took back.
   const running = queue?.state === 'running' || queue?.state === 'waitingNetwork' || queue?.state === 'undoing';
@@ -622,8 +629,10 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
   const sites = Object.keys(queue.stoppedSites ?? {});
   const stoppedLine = isBatch ? (sites.length ? sites.map((site) => BC.siteStopped(site)).join(' ') : null) : listStoppedLine(queue);
   // A batch's Try again would start a playlist queue, so only a playlist queue offers it.
-  const retryable = isBatch ? 0 : retryableEntries(queue.entries, queue.state).length;
+  const reopen = settled ? reselectPost(queue) : null;
+  const retryable = isBatch || reopen ? 0 : retryableEntries(queue.entries, queue.state).length;
   const batchFailed = (queue.counts?.failed ?? 0) + (queue.counts?.timeout ?? 0);
+  const requested = queue.total + (queue.omittedVideos ?? 0);
   const headline = isBatch
     ? queue.state === 'undone'
       ? BC.summaryUndone
@@ -635,10 +644,10 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
     : running
       ? C.adding(Math.min(queue.done + 1, queue.total), queue.total)
       : queue.state === 'full'
-        ? C.summary.full(added, queue.total, already)
+        ? C.summary.full(added, requested, already)
         : queue.state === 'stopped'
-          ? C.summary.stopped(added, queue.total, already)
-          : C.summary.done(added, queue.total, notAddedCount(queue.entries), already);
+          ? C.summary.stopped(added, requested, already)
+          : C.summary.done(added, requested, notAddedCount(queue.entries), already);
 
   return (
     <Screen title={isBatch ? BC.detailsTitle : queue.title || C.title} onBack={onClose}>
@@ -648,6 +657,8 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
         ListHeaderComponent={
           <View style={styles.header}>
             <Text style={styles.count} accessibilityLiveRegion="polite">{headline}</Text>
+            {reopen ? <Text style={styles.meta}>{C.oldSelection}</Text> : null}
+            {queue.omittedVideos ? <Text style={styles.meta}>{C.omittedVideos(queue.omittedVideos)}</Text> : null}
             {stoppedLine ? <Text style={styles.meta}>{stoppedLine}</Text> : null}
             {needAccount > 0 && !running ? <Text style={styles.meta}>{signInCopy.queueNeedAccount(needAccount)}</Text> : null}
             {refused ? <Text style={styles.error}>{signInCopy.queueRetryFailed}</Text> : null}
@@ -658,10 +669,10 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
         renderItem={({ item, index }) => {
           const failed = item.result === 'failed';
           // One failed video can run again by itself once the list has ended.
-          const canRetryOne = !isBatch && settled && queue.state === 'done' && (failed || item.result === 'timeout') && !blocksRetry(item.code);
+          const canRetryOne = !reopen && !isBatch && settled && queue.state === 'done' && (failed || item.result === 'timeout') && !blocksRetry(item.code);
           return (
-            <View style={[styles.resultRow, canRetryOne && styles.resultRowInline]}>
-              <View style={styles.resultText}>
+            <View style={[styles.resultRow, canRetryOne && !narrow && styles.resultRowInline]}>
+              <View style={narrow ? undefined : styles.resultText}>
               <Text style={styles.rowTitle} numberOfLines={2}>{`${index + 1}. ${item.title}`}</Text>
               <Text style={[styles.rowMeta, failed && styles.failed]}>{isBatch && failed ? batchFailureLabel(item.code) ?? entryResultLabel(item, BC.results, BC.failedByKind) : entryResultLabel(item, isBatch ? BC.results : C.results)}</Text>
               </View>
@@ -672,7 +683,8 @@ function QueueView({ id, onClose }: { id: string; onClose: () => void }) {
       />
       {settled ? (
         <View style={styles.bottom}>
-          {canTryWithAccount(queue) ? <Button label={signInCopy.queueTryWithAccount} size="lg" fullWidth disabled={busy} onPress={() => void tryWithAccount()} /> : null}
+          {reopen ? <Button label={C.chooseAgain} size="lg" fullWidth disabled={busy} onPress={() => router.push({ pathname: '/download-options', params: reopen })} /> : null}
+          {!reopen && canTryWithAccount(queue) ? <Button label={signInCopy.queueTryWithAccount} size="lg" fullWidth disabled={busy} onPress={() => void tryWithAccount()} /> : null}
           {retryable > 0 ? <Button label={queue.state === 'done' ? C.tryAgainFailed(retryable) : C.tryAgain} variant="secondary" size="lg" fullWidth disabled={busy} onPress={() => void retry()} /> : null}
           <Button label={C.done} size="lg" fullWidth disabled={busy} onPress={() => void done()} />
         </View>
@@ -709,13 +721,14 @@ const makeStyles = (c: ThemeColors) =>
       marginHorizontal: spacing.lg,
       marginBottom: spacing.sm,
       padding: spacing.md,
+      gap: spacing.md,
       backgroundColor: c.surface,
       borderWidth: 1,
       borderColor: c.border,
       borderRadius: radius.md,
     },
-    // A failed video's Try again sits beside its title and result.
-    resultRowInline: { flexDirection: 'row', alignItems: 'center', gap: spacing.md },
+    // A failed video's Try again sits beside its title and result; under them with large text on a narrow phone.
+    resultRowInline: { flexDirection: 'row', alignItems: 'center' },
     resultText: { flex: 1 },
     moreWrap: { padding: spacing.lg, gap: spacing.sm },
     bottom: { padding: spacing.lg, gap: spacing.sm, borderTopWidth: 1, borderTopColor: c.border },
