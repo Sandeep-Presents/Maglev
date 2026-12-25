@@ -670,6 +670,25 @@ check('bridge methods are capped per host and ignore a caller-supplied page', ()
   assert(/blockFrame[^\n]*whenSpent = false/.test(bridge), 'spent budget leaves frames alone');
 });
 
+check('HTTP sign-in belongs to the active browser tab and consumes a matching challenge once', () => {
+  assert(mod.includes('"onHttpAuth"') && mod.includes('AsyncFunction("answerHttpAuth")'));
+  assert(ts.includes('httpAuthEnabled={!!onHttpAuth}'));
+  const challenge = view.slice(view.indexOf('override fun onReceivedHttpAuthRequest'), view.indexOf('override fun shouldInterceptRequest'));
+  assert(challenge.includes('!currentView(view)') && challenge.includes('!active') && challenge.includes('view !== webView') && challenge.includes('!authNavigation'));
+  assert(challenge.includes('site.equals(host, ignoreCase = true)') && challenge.includes('handler.useHttpAuthUsernamePassword()'));
+  const answer = view.slice(view.indexOf('fun answerHttpAuth'), view.indexOf('private fun browserClient'));
+  assert(/it.id == id[\s\S]*pendingAuth = null[\s\S]*handler.proceed/.test(answer));
+  assert(/submittedAuth = request.url to promise[\s\S]*handler.proceed/.test(answer));
+  assert(!answer.includes('promise.resolve(true)'), 'submitting is not acceptance');
+  assert(challenge.includes('finishHttpAuth(null, false)'), 'a retry rejects the previous attempt');
+  const httpErrors = view.match(/override fun onReceivedHttpError\([\s\S]*?\n        \}/g) || [];
+  assert.strictEqual(httpErrors.length, 1, 'one HTTP error callback handles both paths');
+  assert(/if \(!request\.isForMainFrame\) return\s+if \(!currentView\(view\)\) return\s+finishHttpAuth\(request.url.toString\(\), false\)\s+archiveHandoff.reject/.test(httpErrors[0]));
+  assert(/onPageCommitVisible\(view:[\s\S]{0,250}finishHttpAuth\(url, !loadFailed/.test(view));
+  assert(/fun tearDown[^{]+\{\s*cancelHttpAuth\(\)/.test(view));
+  assert(/active = value\s+if \(!value\) cancelHttpAuth\(\)/.test(view));
+});
+
 if (failed) {
   console.log(`\n${failed} check(s) failed`);
   process.exit(1);

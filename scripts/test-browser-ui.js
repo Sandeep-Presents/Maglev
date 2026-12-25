@@ -16,7 +16,104 @@ function check(name, cond, extra) {
 }
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 
+async function checkHttpAuth() {
+  const { httpAuthStore, canRemember } = await import('../utils/browser/httpAuth.ts');
+  const assert = require('node:assert/strict');
+  let value = null;
+  let reads = 0;
+  let failDelete = false;
+  const store = httpAuthStore({
+    getItemAsync: async () => { reads++; return value; },
+    setItemAsync: async (_, text) => { value = text; },
+    deleteItemAsync: async (key) => {
+      assert.equal(key, 'browser.httpAuth');
+      if (failDelete) throw new Error('delete failed');
+      value = null;
+    },
+  });
+  const login = { origin: 'https://files.example', realm: 'Library', username: 'reader', password: ' a:b ' };
+  const other = { ...login, realm: 'Photos', password: 'other' };
+  const challenge = { origin: login.origin, realm: login.realm, privateMode: false, reuse: true };
+  await Promise.all([store.save(login), store.save(other)]);
+  assert.deepEqual(await store.lookup(challenge), login);
+  assert.deepEqual(await store.lookup({ ...challenge, realm: other.realm }), other);
+  for (const origin of ['https://sub.files.example', 'https://files.example:444', 'https://files.example.test']) {
+    assert.equal(await store.lookup({ ...challenge, origin }), undefined);
+  }
+  assert.equal(await store.lookup({ ...challenge, realm: 'library' }), undefined);
+  check('sign-ins match the exact origin and realm, even with simultaneous saves', true);
+
+  const before = reads;
+  for (const blocked of [{ privateMode: true }, { origin: 'http://files.example' }]) {
+    assert.equal(canRemember({ ...challenge, ...blocked }), false);
+    assert.equal(await store.lookup({ ...challenge, ...blocked }), undefined);
+  }
+  assert.equal(await store.lookup({ ...challenge, reuse: false }), undefined);
+  check('private tabs, cleartext sites and rejected sign-ins skip even the saved lookup', before === reads);
+
+  const edited = { ...login, username: 'new', password: 'replacement' };
+  await store.save(edited);
+  assert.deepEqual(await store.lookup(challenge), edited);
+  await store.remove(edited);
+  assert.deepEqual(await store.list(), [other]);
+  await store.remove(other);
+  assert.equal(value, null);
+  check('edits replace just one sign-in and removing the last deletes the secure item', true);
+
+  value = 'unreadable';
+  await assert.rejects(store.save(login));
+  assert.equal(value, 'unreadable');
+  const beforeClear = reads;
+  await store.clearAll();
+  assert.equal(reads, beforeClear);
+  assert.equal(value, null);
+  await store.save(login);
+  assert.deepEqual(await store.list(), [login]);
+  check('an unreadable item can still be cleared and a fresh sign-in saved', true);
+
+  const port = { ...login, origin: 'https://files.example:444' };
+  const subdomain = { ...login, origin: 'https://sub.files.example' };
+  await Promise.all([store.save(other), store.save(port), store.save(subdomain)]);
+  const beforePrivate = reads;
+  await store.clearSite(login.origin, true);
+  await store.clearSite('http://files.example/', false);
+  assert.equal(reads, beforePrivate);
+  const site = Promise.withResolvers();
+  const sameSite = store.saveIfAccepted(login, site.promise);
+  const differentSite = store.saveIfAccepted({ ...port, username: 'updated' }, site.promise);
+  await store.clearSite('https://FILES.example:443/books', false);
+  site.resolve(true);
+  await Promise.all([sameSite, differentSite]);
+  assert.deepEqual(await store.list(), [subdomain, { ...port, username: 'updated' }]);
+  check('clearing an HTTPS origin forgets all its realms and pending saves, preserving other ports and hosts', true);
+
+  const accepted = Promise.withResolvers();
+  const late = store.saveIfAccepted(login, accepted.promise);
+  const queued = store.save(other);
+  const lookup = store.lookup({ ...challenge, origin: subdomain.origin });
+  await Promise.all([queued, store.clearAll()]);
+  accepted.resolve(true);
+  await late;
+  assert.equal(await lookup, undefined);
+  assert.equal(value, null);
+  assert.equal(await store.lookup(challenge), undefined);
+  assert.deepEqual(await store.list(), []);
+  check('clearing cookies invalidates pending lookups and saves and deletes the whole item after queued edits', true);
+
+  await store.saveIfAccepted(login, Promise.resolve(false));
+  assert.equal(value, null);
+  await store.saveIfAccepted(login, Promise.resolve(true));
+  failDelete = true;
+  await assert.rejects(store.clearAll(), /delete failed/);
+  assert.deepEqual(await store.list(), [login]);
+  failDelete = false;
+  await store.clearAll();
+  assert.equal(value, null);
+  check('a delete failure reaches the caller and the next clear can retry', true);
+}
+
 async function main() {
+  await checkHttpAuth();
   const u = await import('../utils/browserUrl.ts');
   const prefs = await import('../utils/prefs/browser.ts');
   const f = await import('../components/browser/foundFilter.ts');

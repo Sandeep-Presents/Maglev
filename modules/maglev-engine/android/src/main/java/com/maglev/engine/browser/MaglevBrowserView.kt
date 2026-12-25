@@ -49,6 +49,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.HttpAuthHandler
 import android.webkit.WebViewClient
 import kotlin.concurrent.thread
 import android.util.Log
@@ -87,6 +88,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     private val onPage by EventDispatcher<Map<String, Any?>>()
     private val onFound by EventDispatcher<Map<String, Any?>>()
     private val onBlockedCount by EventDispatcher<Map<String, Any?>>()
+    private val onHttpAuth by EventDispatcher<Map<String, Any?>>()
     private val onDownloadRequest by EventDispatcher<Map<String, Any?>>()
     private val onMagnet by EventDispatcher<Map<String, Any?>>()
     private val onRefused by EventDispatcher<Map<String, Any?>>()
@@ -353,6 +355,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     private var loading = false
     /** The address of the main-frame request WebView made last (every redirect hop too). Background thread writes. */
     @Volatile private var mainRequestUrl: String? = null
+    @Volatile private var authNavigation = false
     // The address the last main-frame server redirect pointed at; null once a navigation that is not a redirect starts.
     // A load that fails on it was reached through the site's own redirect, not typed or tapped by the user.
     private var redirectTarget: String? = null
@@ -510,6 +513,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
 
     /** The tab id, read before the first load to find a saved page state (TabStates). */
     fun setTabId(value: String) {
+        if (tabId != value) cancelHttpAuth()
         tabId = value
     }
 
@@ -646,6 +650,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
      * header is not sent: it is deprecated and only adds a fingerprinting signal.
      */
     private fun loadMain(url: String, typed: Boolean = true, retry: ArchiveHandoff.Link? = null) {
+        cancelHttpAuth()
         historyMode.begin()
         expectMain(url)
         val headers = linkedMapOf<String, String>()
@@ -701,6 +706,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
      */
     fun setPrivateMode(value: Boolean) {
         if (value == privateMode) return
+        cancelHttpAuth()
         // Drop what a private page counted before the flag flips, so nothing from it can reach the log afterwards.
         if (privateMode) clearBlockedTally()
         privateMode = value
@@ -923,6 +929,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     fun setActive(value: Boolean) {
         if (value == active) return
         active = value
+        if (!value) cancelHttpAuth()
         archiveHandoff.clear()
         if (destroyed) return
         syncInspections()
@@ -1045,6 +1052,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
      * its page: the next address typed in the tab would otherwise bring the failed page back instead of loading.
      */
     fun forgetPage() {
+        cancelHttpAuth()
         archiveHandoff.clear()
         pageForgotten = true
         pageCallbacks.begin(null)
@@ -1060,6 +1068,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     }
 
     fun goBack() {
+        cancelHttpAuth()
         archiveHandoff.clear()
         if (destroyed) return
         startToken++
@@ -1081,6 +1090,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     }
 
     fun goForward() {
+        cancelHttpAuth()
         archiveHandoff.clear()
         if (destroyed || !webView.canGoForward()) return
         startToken++
@@ -1166,6 +1176,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     }
 
     private fun reloadMainFrame(historyCorrection: Boolean = false, approved: String? = null) {
+        cancelHttpAuth()
         if (!historyCorrection) historyMode.begin()
         clearTypedLoad()
         expectMain(webView.url)
@@ -1174,6 +1185,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     }
 
     fun stop() {
+        cancelHttpAuth()
         archiveHandoff.clear()
         if (destroyed) return
         startToken++
@@ -1661,6 +1673,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     }
 
     private fun tearDown(w: WebView) {
+        cancelHttpAuth()
         archiveHandoff.clear()
         requestView = null
         frameScanners.clear()
@@ -2305,6 +2318,8 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
         // so app.apk sent as application/octet-stream would become app.bin, even when the server named it.
         val name = URLUtil.guessFileName(norm, disposition, cleanMime)
         val size = if (length > 0) length else null
+        if (url == mainRequestUrl) authNavigation = false
+        finishHttpAuth(url, true)
         // A navigation that became a download never reaches onPageFinished.
         if (loading) {
             loading = false
@@ -2719,6 +2734,54 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
 
     // region Clients
 
+    private data class PendingAuth(val id: Int, val url: String, val handler: HttpAuthHandler)
+
+    var httpAuthEnabled = false
+    private var authId = 0
+    private var pendingAuth: PendingAuth? = null
+
+    // proceed() only submits the credentials. Keep the promise, never the password, until
+    // the matching response arrives. A second challenge must leave any saved entry intact.
+    private var submittedAuth: Pair<String, Promise>? = null
+
+    private fun finishHttpAuth(url: String?, accepted: Boolean) {
+        val (target, result) = submittedAuth ?: return
+        if (url != null && target != url) return
+        submittedAuth = null
+        result.resolve(accepted && url == target && target == mainRequestUrl && active && !destroyed)
+    }
+
+    private fun failHttpAuth(url: String?) {
+        if (url == mainRequestUrl) authNavigation = false
+        finishHttpAuth(url, false)
+    }
+
+    private fun cancelHttpAuth() {
+        finishHttpAuth(null, false)
+        val request = pendingAuth ?: return
+        pendingAuth = null
+        request.handler.cancel()
+        if (!destroyed) onHttpAuth(mapOf("id" to request.id, "cancelled" to true))
+    }
+
+    // View commands and HttpAuthHandler both run on the UI thread. A late reply must never
+    // consume another challenge, even on the same host after switching tabs.
+    fun answerHttpAuth(id: Int, username: String?, password: String, promise: Promise) {
+        val request = pendingAuth?.takeIf { it.id == id }
+        if (request == null) {
+            promise.resolve(false)
+            return
+        }
+        pendingAuth = null
+        if (username == null || destroyed || !active || request.url != mainRequestUrl) {
+            request.handler.cancel()
+            promise.resolve(false)
+            return
+        }
+        submittedAuth = request.url to promise
+        request.handler.proceed(username, password)
+    }
+
     /** Some redirects commit without another page start. Keep scanner ownership on the visible page. */
     private fun acceptDocument(view: WebView, url: String?): Boolean {
         // History may already name the redirect before the document commits.
@@ -2732,6 +2795,30 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
     private fun currentView(view: WebView) = view === requestView && !destroyed && !pageForgotten
 
     private fun browserClient() = object : WebViewClient() {
+        override fun onReceivedHttpAuthRequest(view: WebView, handler: HttpAuthHandler, host: String, realm: String?) {
+            // Android supplies a host and realm, but no URL. Only handle the current top-level
+            // navigation, never a different site's challenge inside a page or a hidden tab.
+            val url = mainRequestUrl
+            val uri = url?.let { Uri.parse(it) }
+            val scheme = uri?.scheme?.lowercase()
+            val site = uri?.host?.lowercase()
+            if (!httpAuthEnabled || !currentView(view) || !active || view !== webView || pendingAuth != null ||
+                url == null || site.isNullOrEmpty() || !site.equals(host, ignoreCase = true) ||
+                (scheme != "https" && scheme != "http") || uri.userInfo != null || !authNavigation) {
+                handler.cancel()
+                return
+            }
+            val port = uri.port
+            val suffix = if (port == -1 || port == (if (scheme == "https") 443 else 80)) "" else ":$port"
+            finishHttpAuth(null, false)
+            val request = PendingAuth(++authId, url, handler)
+            pendingAuth = request
+            onHttpAuth(mapOf(
+                "id" to request.id, "origin" to "$scheme://$site$suffix", "realm" to realm.orEmpty(),
+                "privateMode" to privateMode, "reuse" to handler.useHttpAuthUsernamePassword(),
+            ))
+        }
+
         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
             val uri = request.url ?: return null
             val scheme = uri.scheme?.lowercase()
@@ -2756,6 +2843,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
             if (visit != null) {
                 historyMode.request(url, request.method, historyOwner)
                 mainRequestUrl = url
+                authNavigation = true
                 if (blockingOn(host)) {
                     // A page waits (at most one budget, silently) for an engine built from the lists on now, so it never
                     // loads unblocked. If even the APK's lists can't build, it shows "Blocking couldn't start".
@@ -2825,12 +2913,14 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
                 // Sub-frames: only web pages load; anything else is refused, but never reported as a refusal of the page.
                 return scheme != "http" && scheme != "https" && uri.toString() != "about:blank"
             }
+            cancelHttpAuth()
             archiveHandoff.clear()
             redirectInFlight = request.isRedirect
             redirectTarget = if (request.isRedirect) uri.toString() else null
             // A server redirect never reaches shouldInterceptRequest, so the page's current address is taken here too:
             // a certificate error on the redirect's target must still show the refusal.
             mainRequestUrl = uri.toString()
+            authNavigation = true
             if (request.isRedirect && typedLoad) typedUrls += typedKey(uri.toString())
             // The http address answered with a redirect, perhaps to the https page that failed before: that one is a new load.
             if (request.isRedirect) failedTryKey = null
@@ -3014,6 +3104,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
                 archiveHandoff.reject(owner, failed)
             }
             if (!pageCallbacks.owns(failed) && !pageCallbacks.matchesRedirect(failed, view.url, view.originalUrl, request.isRedirect)) return
+            failHttpAuth(failed)
             val lookup = error.errorCode == WebViewClient.ERROR_HOST_LOOKUP
             val pending = upgrade
             val viaRedirect = lookup && failed != null && (request.isRedirect || redirectTarget?.substringBefore('#') == failed.substringBefore('#'))
@@ -3073,6 +3164,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
             if (!pageCallbacks.start(url)) return
             documentMode = desktopMode
             traversalMode = null
+            if (pendingAuth?.url != url && submittedAuth?.first != url) cancelHttpAuth()
             archiveHandoff.clear()
             queuedTraversal = null
             pageHost = url?.let { Uri.parse(it).host?.lowercase() }
@@ -3122,6 +3214,8 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
         override fun onPageCommitVisible(view: WebView, url: String?) {
             if (!currentView(view)) return
             if (!acceptDocument(view, url)) return
+            if (url == mainRequestUrl) authNavigation = false
+            if (view === webView) finishHttpAuth(url, !loadFailed && sslRefusedUrl == null)
             archiveHandoff.clear()
             // The error page WebView draws can commit too, but loadFailed is already set by then.
             if (!loadFailed) pageCommitted = true
@@ -3142,6 +3236,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
             if (!acceptDocument(view, url)) return
             if (!loadFailed) pageCallbacks.commit()
             navigationPending = false
+            if (url == mainRequestUrl) authNavigation = false
             titleStale = false
             loading = false
             progress = 100
@@ -3212,7 +3307,9 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
 
         override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
             if (!request.isForMainFrame) return
-            if (currentView(view)) archiveHandoff.reject(synchronized(tracker) { mainRequests.current }, request.url.toString())
+            if (!currentView(view)) return
+            finishHttpAuth(request.url.toString(), false)
+            archiveHandoff.reject(synchronized(tracker) { mainRequests.current }, request.url.toString())
         }
 
         @android.annotation.TargetApi(27)
@@ -3237,6 +3334,7 @@ class MaglevBrowserView(context: Context, appContext: AppContext) : ExpoView(con
             // (an ad host that is let through, say) fails that one load and says nothing about the page or its lock.
             val failed = error.url ?: return
             if (failed.substringBefore('#') != mainRequestUrl?.substringBefore('#')) return
+            finishHttpAuth(null, false)
             sslRefusedUrl = failed
             emitPage()
             refuse(failed, "ssl")
